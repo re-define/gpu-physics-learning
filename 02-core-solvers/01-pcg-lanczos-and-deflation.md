@@ -48,6 +48,18 @@ $$\mathbf{p}_{k+1} = \mathbf{r}_{k+1} + \beta_k \mathbf{p}_k$$
 
 $$\alpha_k = \frac{\mathbf{r}_k^\top \mathbf{r}_k}{\mathbf{p}_k^\top \mathbf{A} \mathbf{p}_k}, \qquad \beta_k = \frac{\mathbf{r}_{k+1}^\top \mathbf{r}_{k+1}}{\mathbf{r}_k^\top \mathbf{r}_k}$$
 
+#### 🧮 手算小例子 1：亲手跑一遍 $2\times 2$ CG——2 步直达精确解！
+求解 $\mathbf{A}\mathbf{x} = \mathbf{b}$，其中 $\mathbf{A} = \begin{bmatrix} 4 & 0 \\ 0 & 1 \end{bmatrix},\; \mathbf{b} = \begin{bmatrix} 4 \\ 1 \end{bmatrix}$（精确解 $\mathbf{x}^* = [1, 1]^\top$），从 $\mathbf{x}_0 = [0, 0]^\top$ 出发：
+- **第 0 步**：$\mathbf{r}_0 = \mathbf{p}_0 = [4, 1]^\top$，$\gamma_0 = 4^2+1^2 = 17$，$\mathbf{A}\mathbf{p}_0 = [16, 1]^\top$，$\mathbf{p}_0^\top \mathbf{A}\mathbf{p}_0 = 65$：
+  $$\alpha_0 = \frac{17}{65}, \qquad \mathbf{x}_1 = \begin{bmatrix} 68/65 \\ 17/65 \end{bmatrix}, \qquad \mathbf{r}_1 = \mathbf{r}_0 - \alpha_0\mathbf{A}\mathbf{p}_0 = \frac{12}{65}\begin{bmatrix} -1 \\ 4 \end{bmatrix}$$
+  *(核对：$\mathbf{r}_1^\top \mathbf{r}_0 = \frac{12}{65}(-4+4) = 0$，新旧残差严格正交！)*
+- **第 1 步**：$\gamma_1 = \frac{144\times 17}{65^2}$，$\beta_0 = \frac{\gamma_1}{\gamma_0} = \frac{144}{65^2}$（注意 $\sqrt{\beta_0} = \frac{12}{65}$！），新共轭方向：
+  $$\mathbf{p}_1 = \mathbf{r}_1 + \beta_0\mathbf{p}_0 = \frac{12\times 17}{65^2}\begin{bmatrix} -1 \\ 16 \end{bmatrix}$$
+  *(核对 $\mathbf{A}$-共轭：$\mathbf{p}_0^\top \mathbf{A}\mathbf{p}_1 \propto [4,1]\cdot[-4,16] = 0$！)*
+  算得 $\alpha_1 = \frac{65}{68}$，更新：
+  $$\mathbf{x}_2 = \begin{bmatrix} 68/65 \\ 17/65 \end{bmatrix} + \frac{65}{68}\cdot\frac{12\times 17}{65^2}\begin{bmatrix} -1 \\ 16 \end{bmatrix} = \begin{bmatrix} (68-3)/65 \\ (17+48)/65 \end{bmatrix} = \mathbf{\begin{bmatrix} 1 \\ 1 \end{bmatrix} = \mathbf{x}^*}$$
+最速下降法会沿垂直锯齿无限逼近，而 CG 仅用 **2 步** 就零误差直达碗底！
+
 ### 2.3 CG 的收敛速率定理
 通过 Chebyshev 多项式极小极大性质可以严格证明，CG 第 $k$ 步的 $\mathbf{A}$-能量误差满足：
 
@@ -111,6 +123,16 @@ $$\mathbf{T}_m = \begin{bmatrix}
 \end{bmatrix}$$
 
 对这个极小的 $m \times m$（如 $m \le 60$）三对角矩阵做一次几乎零成本的特征分解 $\mathbf{T}_m \mathbf{s}_j = \theta_j \mathbf{s}_j$，取最小的 $r = 6$ 个特征值对应的 **Ritz 向量** $\mathbf{u}_j = \mathbf{V}_m \mathbf{s}_j$，就**零额外 SpMV** 精准抓住了预条件系统 $\mathbf{M}^{-1}\mathbf{A}$ 中最拖后腿的 6 个极低频/高刚度瓶颈模态！
+
+#### 🧮 手算小例子 2：用上面手算的 3 个 CG 标量 $(\alpha_0, \alpha_1, \beta_0)$ 魔法般还原 $\mathbf{A}$ 的精确特征值！
+把刚才手算例子 1 中顺手得到的 3 个标量 $\alpha_0 = \frac{17}{65},\; \alpha_1 = \frac{65}{68},\; \sqrt{\beta_0} = \frac{12}{65}$ 直接填进 $2\times 2$ Lanczos 矩阵 $\mathbf{T}_2$：
+- $T_{11} = \frac{1}{\alpha_0} = \frac{65}{17}$；
+- $T_{12} = T_{21} = -\frac{\sqrt{\beta_0}}{\alpha_0} = -\frac{12}{17}$；
+- $T_{22} = \frac{1}{\alpha_1} + \frac{\beta_0}{\alpha_0} = \frac{68}{65} + \frac{144}{65\times 17} = \frac{20}{17}$。
+
+于是 $\mathbf{T}_2 = \frac{1}{17}\begin{bmatrix} 65 & -12 \\ -12 & 20 \end{bmatrix}$。立刻检查它的迹与行列式：
+$$\operatorname{tr}(\mathbf{T}_2) = \frac{65+20}{17} = \mathbf{5}, \qquad \det(\mathbf{T}_2) = \frac{65\times 20 - 12^2}{17^2} = \frac{1156}{289} = \mathbf{4}$$
+特征方程 $\theta^2 - 5\theta + 4 = 0 \implies \theta_1 = \mathbf{4},\; \theta_2 = \mathbf{1}$ —— **与原矩阵 $\mathbf{A}=\operatorname{diag}(4,1)$ 的真实特征值一字不差完全相等，且没有多算哪怕一次矩阵乘法！**
 
 ---
 

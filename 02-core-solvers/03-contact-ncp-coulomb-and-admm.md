@@ -46,6 +46,10 @@ $$v_n = +\mu \|\mathbf{v}_t\|_2 > 0$$
 
 也就是说，**只要物体一滑动，凸化模型就会产生一个凭空向上的法向速度 $v_n = \mu \|\mathbf{v}_t\|_2$，让物体像踩在隐形斜坡上一样“自动向上起飞/爬坡”（称为 Gliding/Detachment Artifact）！** 真实物理中贴地滑动时法向速度明明必须是 $v_n = 0$！
 
+> **🧮 10 秒数字直觉**：把一块摩擦系数 $\mu = 0.5$ 的木块以 $v_t = 1.0\text{ m/s}$ 的速度水平推过冰面：
+> - 凸化关联模型会强行算出一个垂直向上的起飞速度 $v_n = 0.5 \times 1.0 = \mathbf{+0.5\text{ m/s}}$（木块莫名其妙飘离桌面！）；
+> - 而下面的 De Saxcé 修正把 $\hat{v}_n = v_n + 0.5$ 代入 $\hat{v}_n = 0.5$，精准解出真实物理 $v_n = \mathbf{0}$！
+
 ### 2.2 De Saxcé 双势修正算子 $\boldsymbol{\Gamma}_\mu$ 的神来之笔
 De Saxcé & Feng (1998) 发现：把真实接触速度 $\mathbf{v}$ 沿法向人为加上一个非负偏移量：
 
@@ -131,6 +135,13 @@ $$\Pi_{\mathcal{K}_\mu}(\mathbf{z}_t, z_n) = \begin{cases}
 (\mathbf{0}, 0), & \mu \|\mathbf{z}_t\|_2 + z_n \le 0 \\
 \left(\dfrac{\mu p_n^*}{\|\mathbf{z}_t\|_2}\mathbf{z}_t,\; p_n^*\right),\;\; p_n^* = \dfrac{z_n + \mu\|\mathbf{z}_t\|_2}{1+\mu^2}, & \text{其他}
 \end{cases}$$
+
+#### 🧮 手算小例子：3 组具体向量验收全部 3 个分支（设 $\mu = 0.5$，故 $1+\mu^2 = 1.25$）
+1. **粘滞（锥内部）** $\mathbf{z} = (1, 0, 4)$：$r = 1 \le 0.5\times 4 = 2 \implies \Pi(\mathbf{z}) = \mathbf{(1, 0, 4)}$（原样保留）；
+2. **分离（极锥区）** $\mathbf{z} = (1, 0, -2)$：$\mu r + z_n = 0.5 - 2 = -1.5 \le 0 \implies \Pi(\mathbf{z}) = \mathbf{(0, 0, 0)}$（接触力归零）；
+3. **滑动（锥侧面）** $\mathbf{z} = (3, 4, 2)$：$r = \sqrt{3^2+4^2} = 5 > 0.5\times 2 = 1$ 且 $\mu r + z_n = 4.5 > 0$，套用闭式公式：
+   $$p_n^* = \frac{2 + 0.5\times 5}{1.25} = \mathbf{3.6}, \qquad \mathbf{p}_t^* = \frac{0.5\times 3.6}{5}(3, 4) = \mathbf{(1.08,\; 1.44)}$$
+   **验算是否刚好落在圆锥边界上**：$\|\mathbf{p}_t^*\|_2 = \sqrt{1.08^2+1.44^2} = 1.80 = 0.5 \times 3.6 = \mu p_n^*$——分毫不差！
 
 ---
 

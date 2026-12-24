@@ -29,6 +29,16 @@ $$\begin{bmatrix} \dot{x} \\ \dot{v} \end{bmatrix} = \begin{bmatrix} 0 & 1 \\ -\
    $$\mu = \frac{1 \pm i h\omega}{1 + h^2\omega^2} \implies |\mu| = \frac{1}{\sqrt{1 + h^2\omega^2}} < 1 \quad (\forall h > 0,\; \forall \omega > 0)$$
    **无条件稳定（Unconditionally Stable）！** 无论刚度 $k$ 多大、时间步长 $h$ 多大，振幅绝不发散。代价是每一步必须求解一个**非线性方程组**。
 
+#### 🧮 手算小例子 1：硬弹簧（$m=1, k=100, h=0.5$）—— 2 步看清显式爆炸 vs 隐式稳如泰山！
+把弹簧拉到 $x_0 = 1.0$ 静止松手（$v_0 = 0$），$\omega^2 = k/m = 100$：
+- **显式欧拉**（$x_{n+1} = x_n + 0.5 v_n,\; v_{n+1} = v_n - 50 x_n$）：
+  - 第 1 步：$x_1 = 1.0,\; v_1 = -50$；
+  - 第 2 步：$x_2 = 1.0 + 0.5(-50) = \mathbf{-24.0},\; v_2 = -50 - 50(1.0) = \mathbf{-100}$；
+  - 第 3 步：$x_3 = -24 + 0.5(-100) = \mathbf{-74.0}$……**瞬间炸出宇宙！**
+- **隐式欧拉**（$x_{n+1} = \frac{x_n + h v_n}{1 + h^2\omega^2},\; v_{n+1} = \frac{v_n - h\omega^2 x_n}{1 + h^2\omega^2}$，分母 $1 + 0.25\times 100 = 26$）：
+  - 第 1 步：$x_1 = \frac{1}{26} \approx \mathbf{+0.0385},\; v_1 = \frac{-50}{26} \approx \mathbf{-1.923}$；
+  - 第 2 步：$x_2 = \frac{0.0385 + 0.5(-1.923)}{26} \approx \mathbf{-0.0355}$——**平滑回到平衡位置，丝毫不炸！**
+
 ---
 
 ## 2. 核心定理：隐式欧拉的优化变分等价形式（Incremental Potential）
@@ -82,6 +92,12 @@ $$\mathbf{F} = \mathbf{D}_s \mathbf{D}_m^{-1} \in \mathbb{R}^{3\times 3}$$
 - $\mathbf{F} = \mathbf{R} \in SO(3)$（旋转矩阵）：纯刚体旋转，弹性势能**必须严格为 0**（客观性/旋转不变性）；
 - $J = \det(\mathbf{F})$：体积变化比！$J = 1$ 保体积，$J \le 0$ 表示四面体被压扁甚至**翻转（Inversion）**——物理上绝对不允许！
 
+#### 🧮 手算小例子 2：用 2D 直角三角形秒懂变形梯度 $\mathbf{F}$ 与 $\det(\mathbf{F})$！
+取初始三角形三顶点 $\mathbf{X}_0=(0,0),\; \mathbf{X}_1=(1,0),\; \mathbf{X}_2=(0,1)$，于是初始边矩阵是单位阵 $\mathbf{D}_m = \mathbf{I}_2$，变形梯度直接就是当前边矩阵 $\mathbf{F} = \mathbf{D}_s$！
+- **情况 A（刚体逆时针旋转 $90^\circ$）**：新边为 $(0,1)$ 与 $(-1,0) \implies \mathbf{F} = \begin{bmatrix} 0 & -1 \\ 1 & 0 \end{bmatrix}$。检验 $\mathbf{F}^\top \mathbf{F} = \mathbf{I}_2$、$J = \det(\mathbf{F}) = +1 \implies$ 弹性势能严格等于 $0$！
+- **情况 B（水平拉长 2 倍）**：$\mathbf{F} = \begin{bmatrix} 2 & 0 \\ 0 & 1 \end{bmatrix} \implies I_1 = \|\mathbf{F}\|_F^2 = 5 > 2,\; J = +2$（面积变 2 倍，产生弹性回拉力）。
+- **情况 C（顶点 1 翻转穿过对边跑到 $(-1, 0)$）**：$\mathbf{F} = \begin{bmatrix} -1 & 0 \\ 0 & 1 \end{bmatrix} \implies J = \det(\mathbf{F}) = \mathbf{-1 < 0}$！**三角形里外翻面了！** 这就是为什么 Stable Neo-Hookean 要用 $J-1$ 项、IPC 要用对数屏障强力阻止 $J \le 0$ 翻转。
+
 ### 3.2 应变不变量与常用本构势能
 为了满足旋转不变性（$\Psi(\mathbf{R}\mathbf{F}) = \Psi(\mathbf{F})$），能量密度 $\psi(\mathbf{F})$ 只能依赖右柯西-格林变形张量 $\mathbf{C} = \mathbf{F}^\top \mathbf{F}$ 的不变量：
 - $I_1 = \operatorname{tr}(\mathbf{C}) = \|\mathbf{F}\|_F^2$（总拉伸量度）；
@@ -107,7 +123,7 @@ $$\psi_{\text{SNH}}(\mathbf{F}) = \frac{\mu}{2}(I_1 - 3) - \mu(J - 1) + \frac{\l
 - **致命短板**：一旦机器人包含**闭环运动链（Closed Kinematic Loops）**（如四连杆腿部驱动、并联机械手），各关节角不再独立，必须人为“剪断”闭环并额外附加软等式约束，导致过约束病态、模型偏置与漂移。
 
 ### 4.2 最大坐标（Maximal Coordinates）
-- **思想**：不管有多少关节，让每个刚体 $i \in \{1,\dots,n_b\}$ 各自独立拥有完整的三维位姿 $\mathbf{q}_i = (\mathbf{r}_i, \mathfrak{q}_i) \in \mathbb{R}^3 \times S^3$ 与 6D 空间旋量速度 $\mathbf{u}_i = (\mathbf{v}_i, \boldsymbol{\omega}_i) \in \mathbb{R}^6$。
+- **思想**：不管有多少关节，让每个刚体 $i \in \{1,\dots,n_b\}$ 各自独立拥有完整的三维位姿 $\mathbf{q}_i = (\mathbf{r}_i, \mathfrak{q}_i) \in \mathbb{R}^3 \times S^3$ 与 6D 空间旋量速度 $\mathbf{u}_i = (\mathbf{v}_i, \boldsymbol{\omega}_i) \in \mathbb{R}^6$（关于旋转矩阵 $\mathbf{R}_i$、四元数 $\mathfrak{q}_i$、世界系惯量 $\mathbf{R}_i \mathbf{I}_i^b \mathbf{R}_i^\top$ 以及雅可比 $\mathbf{J}_b$ 的完整手推过程，详见专门的独立基础篇 [1.5 三维刚体运动学与约束雅可比手推实战](05-3d-rotations-rigid-body-and-jacobians.md)！）。
 - **质量矩阵**：极其简单！永远是 $6\times 6$ 的**块对角矩阵**（求逆只需对每个 $3\times 3$ 惯量张量单独求逆，复杂度严格 $O(n_b)$）：
   $$\mathbf{M} = \operatorname{diag}(\mathbf{M}_1, \dots, \mathbf{M}_{n_b}), \qquad \mathbf{M}_i = \begin{bmatrix} m_i \mathbf{I}_3 & \mathbf{0} \\ \mathbf{0} & \mathbf{R}_i \mathbf{I}_i^b \mathbf{R}_i^\top \end{bmatrix}$$
 - **所有关节与闭环完全统一**：每个关节写为代数双边约束 $\mathbf{f}(\mathbf{q}) = \mathbf{0}$，其速度级形式为 $\mathbf{J}_b(\mathbf{q})\mathbf{u} = \mathbf{0}$。**闭环约束与普通串联关节在方程里长得一模一样，零特殊处理！**

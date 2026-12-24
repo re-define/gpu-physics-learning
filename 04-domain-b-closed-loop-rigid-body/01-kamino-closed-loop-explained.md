@@ -1,6 +1,7 @@
 # 4.1 Kamino 闭环多刚体动力学与大规模并行架构解析
 
-> **前置要求**：已掌握 [1.3 最大坐标 vs 约简坐标](../01-foundations/03-computational-mechanics-basics.md)、[1.4 GPU 架构与 CUDA Graph](../01-foundations/04-gpu-architecture-and-roofline.md) 及 [2.3 摩擦接触 NCP 与 PADMM](../02-core-solvers/03-contact-ncp-coulomb-and-admm.md)。
+> **前置要求**：已掌握 [1.3 最大坐标 vs 约简坐标](../01-foundations/03-computational-mechanics-basics.md)、[1.4 GPU 架构与 CUDA Graph](../01-foundations/04-gpu-architecture-and-roofline.md)、[1.5 三维刚体运动学与雅可比](../01-foundations/05-3d-rotations-rigid-body-and-jacobians.md) 及 [2.3 摩擦接触 NCP 与 PADMM](../02-core-solvers/03-contact-ncp-coulomb-and-admm.md)。
+> **💡 零基础一句话直觉**：普通机器人像一棵树（躯干分出四肢，互不打结），所以约简坐标很快；但精密仿生腿/并联机械臂里有大量“首尾相连的闭合铁环（闭环连杆）”，`Kamino` 让每个零件各自拥有 6 自由度、把所有关节一视同仁写成代数约束，再在 GPU 上同时精确求解上千个闭环机器人的硬接触！
 > **阅读目标**：深入理解 **Kamino（Tsounis et al., 2026，Disney Research & NVIDIA，集成于开源 Newton 引擎）** 如何将含几十个闭环运动链的复杂机器人搬上 GPU 实现数千异构世界并行，并剖析实测的 9 种 Newton 求解器“速度 × 精度”帕累托前沿。
 
 ---

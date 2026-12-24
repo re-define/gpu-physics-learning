@@ -1,6 +1,7 @@
 # 5.2 原创 SOTA：WC-Mimic（BA-WarmStart + $O(W)$ LPT 持久工作窃取 Newton）
 
-> **前置要求**：已掌握 [1.4 GPU 尾波效应与 LPT 调度](../01-foundations/04-gpu-architecture-and-roofline.md) 与 [5.1 MuJoCo Warp 原始空间高斯-牛顿推导](01-mujoco-warp-and-instantmimic-explained.md)。
+> **前置要求**：已掌握 [1.4 GPU 尾波效应与 LPT 调度](../01-foundations/04-gpu-architecture-and-roofline.md)、[1.6 桶装前缀和散射原语](../01-foundations/06-sparse-matrices-and-gpu-data-structures.md)、[1.9 强化学习 PPO 与 Decimation 子步机制](../01-foundations/09-rl-ppo-and-pd-control-basics.md) 与 [5.1 MuJoCo Warp 原始空间高斯-牛顿推导](01-mujoco-warp-and-instantmimic-explained.md)。
+> **💡 零基础一句话看懂本篇两大招数**：① 每次强化学习刚换新动作（`Substep 0`）时，别盲目抄上一帧旧答案当起跑点，而是先比对新旧起点能量择优出发（`BA-WarmStart / Sub0-TriGuard`）；② 同时跑几千个机器人时，别按编号排队，而是花 3 微秒按“接触有多重 + 离收敛有多远”把最慢的世界排最前面先算、轻世界最后填缝（`WC-Newton`），算出的每一个浮点数与原版**一比特不差（`0.00e+00`）**，却能消灭 GPU 收尾空转！
 > **查新去重结论**：2024–2026 文献检索确认，目前尚无任何 GPU RL 物理引擎揭示并修复 **MuJoCo Warp 缺失热启动代价守卫导致控制边界（Substep 0）退化 10.6%** 的问题（`BA-WarmStart`），也无任何多体物理求解器将 **$O(W)$ 零排序 4 桶 LPT 分桶派发 + 持久工作窃取 Newton 核（`WC-Newton`）** 引入 100% 比特精确的大规模 RL 仿真。
 
 ---
@@ -104,7 +105,17 @@ $$\Phi_t(\mathbf{a}) = \frac{1}{2}(\mathbf{a} - \mathbf{a}_{\text{smooth}, t})^\
 
 ---
 
+## 4. 阶段三实机引擎延伸：`8-Bucket (nefc+grad_dot) LPT`、`Sub0-TriGuard` 与 11 项真实 PPO 任务
+在实机 `InstantMimic` 生产级 PPO 管线中，我们将上述方法进一步升级为 **`WC-Newton v2`（8 桶 `nefc+grad_dot` 联合评分，同时兼容 `block_dim=32` 单 Warp 与 `block_dim=64` 双 Warp）** 与 **`Sub0-TriGuard`（三候选原始代价支配择优）**，横跨 **4 类机器人形态 × 11 项真实 RL/特技任务**：
+- 跨 **Unitree G1 (`32`)**、**Isaac-Ant (`32`)**、**SNU 284-Muscle (`64` 双 Warp)** 全部实现 **`max|Δqacc| = 0.00e+00`** 100% IEEE-754 位精确；
+- **真实端到端 PPO 训练**：Unitree G1 `side_kick` 提速 **`1.16×`**（`225.0 → 261.9 kFPS`），`Isaac-Ant-Direct-v0` 稳态提速 **`1.31×`** 突破 **`1.10M FPS`**，SNU 284 肌肉后空翻提速 **`1.05×`**，轻接触 1-iter 任务严格保持 `1.00×–1.01×` 零回归。
+
+完整证明、自适应部署律与 11 项任务总表见 [阶段三 33 数据集实机 SOTA 报告](../06-research-reports/04-phase3-live-engine-33-dataset-sota.md)。
+
+---
+
 > **进入第六模块（完整研究与实证总报告归档）**：
 > - [6.1 前沿论文全景深度调研报告](../06-research-reports/01-frontier-papers-survey.md)
 > - [6.2 阶段一：前沿优化思路与基准实证报告](../06-research-reports/02-phase1-bottleneck-experiments.md)
 > - [6.3 阶段二：三大方向原创 SOTA 创新研究总报告](../06-research-reports/03-phase2-three-sota-innovations.md)
+> - [6.4 阶段三：跨 33 数据集实机引擎 SOTA 突破总报告](../06-research-reports/04-phase3-live-engine-33-dataset-sota.md)

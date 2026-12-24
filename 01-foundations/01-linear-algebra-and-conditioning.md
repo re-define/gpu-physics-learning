@@ -1,10 +1,13 @@
 # 1.1 线性代数与数值病态分析：SPD、特征值、条件数、Cholesky 与 Schur 补
 
 > **阅读目标**：理解物理仿真中几乎所有核心线性系统 $\mathbf{A}\mathbf{x} = \mathbf{b}$ 的数学本质——为什么物理矩阵几乎都是对称正定（SPD）的？什么是条件数 $\kappa(\mathbf{A})$，为什么“刚度差 100 万倍”会让求解器停滞甚至炸掉？如何高效求解 Cholesky 分解？以及如何用 **Schur 补（Schur Complement）** 将几百维耦合系统精确压缩成几十维？
+> **零基础提示**：如果对矩阵转置、内积或范数记号不熟，建议先花 5 分钟浏览 [0.0 零基础总导读与符号速查手册](../00-start-here-guide-and-glossary.md)。
 
 ---
 
 ## 1. 对称正定矩阵（SPD）与物理能量的几何意义
+
+> **💡 一句话直觉**：可以把任意实数 $a > 0$ 的一元二次函数 $y = \frac{1}{2}a x^2$ 想象成一个**开口严格向上的光滑圆碗**——无论你在碗边哪里放一颗玻璃球，它一定会滚到唯一最低的碗底！**对称正定矩阵（SPD）就是正数 $a > 0$ 在 $n$ 维空间里的完美推广**。
 
 ### 1.1 定义
 设 $\mathbf{A} \in \mathbb{R}^{n \times n}$ 是一个实方阵。如果同时满足：
@@ -87,6 +90,13 @@ $$\frac{\|\Delta \mathbf{x}\|_2}{\|\mathbf{x}\|_2} \le \|\mathbf{A}\|_2 \|\mathb
   - 当 $\kappa = 10^{10}$ 时，纯 FP32 彻底撞上数值墙（哪怕迭代一万次也无法越过 $3\times 10^{-3}$）！
 - 这正是我们在 **方向 B** 引入**保库仑锥 Ruiz 矩阵平衡**（降低 $\kappa$）与**按需 FP64 迭代精修**（利用 $u_{64} \approx 2.2\times 10^{-16}$）的根本原因。
 
+#### 🧮 手算小例子 1：亲眼见证 $\kappa = 100$ 如何把 1% 输入误差放大 100 倍！
+设 $2\times 2$ 对角矩阵 $\mathbf{A} = \begin{bmatrix} 100 & 0 \\ 0 & 1 \end{bmatrix}$（显然 $\lambda_{\max}=100, \lambda_{\min}=1 \implies \kappa_2(\mathbf{A}) = 100$），右端项 $\mathbf{b} = \begin{bmatrix} 100 \\ 0 \end{bmatrix}$，精确解是 $\mathbf{x}^* = \begin{bmatrix} 1 \\ 0 \end{bmatrix}$（$\|\mathbf{x}^*\|_2 = 1$）。
+现在给右端项混入一个极小的舍入扰动 $\Delta \mathbf{b} = \begin{bmatrix} 0 \\ 1 \end{bmatrix}$（相对误差仅 $\frac{\|\Delta \mathbf{b}\|_2}{\|\mathbf{b}\|_2} = \frac{1}{100} = \mathbf{1\%}$！）：
+- 求解 $\mathbf{A}\Delta \mathbf{x} = \Delta \mathbf{b}$ 得 $\Delta \mathbf{x} = \begin{bmatrix} 0 \\ 1 \end{bmatrix}$；
+- 解的相对误差变成 $\frac{\|\Delta \mathbf{x}\|_2}{\|\mathbf{x}^*\|_2} = \frac{1}{1} = \mathbf{100\%}$！
+**仅仅 1% 的微小噪音，经过 $\kappa=100$ 的矩阵一解，直接把答案彻底毁掉（放大了整整 100 倍！）** —— 而现实软硬体耦合的 $\kappa$ 是 $10^6$ 甚至 $10^{12}$！
+
 ---
 
 ## 3. Cholesky 分解（$\mathbf{A} = \mathbf{L}\mathbf{L}^\top$）的逐步推导
@@ -121,6 +131,20 @@ $$A_{ij} = \sum_{k=1}^{\min(i,j)} L_{ik} L_{jk}$$
   2. **后向代换（Backward Substitution）** 解 $\mathbf{L}^\top \mathbf{x} = \mathbf{y}$：$x_i = \frac{1}{L_{ii}}\left(y_i - \sum_{k=i+1}^{n} L_{ki} x_k\right)$（$i=n\to 1$）。
 
 **关键特性**：如果方程左边矩阵 $\mathbf{A}$ 不变，而右端项 $\mathbf{b}$ 反复变化（例如 ADMM 迭代 50 次，或混合精度迭代精修），只需做 **1 次 $O(n^3)$ 分解**，后续每次只需极便宜的 **$O(n^2)$ 三角代换**！
+
+#### 🧮 手算小例子 2：30 秒手算一个 $3\times 3$ 矩阵的 Cholesky 分解！
+对 $\mathbf{A} = \begin{bmatrix} 4 & 2 & 0 \\ 2 & 10 & 3 \\ 0 & 3 & 10 \end{bmatrix}$ 套用上面的左视递推公式（逐列从左到右算）：
+- **第 1 列（$j=1$）**：
+  $L_{11} = \sqrt{A_{11}} = \sqrt{4} = \mathbf{2}$；
+  $L_{21} = A_{21}/L_{11} = 2/2 = \mathbf{1}$；
+  $L_{31} = A_{31}/L_{11} = 0/2 = \mathbf{0}$。
+- **第 2 列（$j=2$）**：
+  $L_{22} = \sqrt{A_{22} - L_{21}^2} = \sqrt{10 - 1^2} = \mathbf{3}$；
+  $L_{32} = (A_{32} - L_{31}L_{21})/L_{22} = (3 - 0\times 1)/3 = \mathbf{1}$。
+- **第 3 列（$j=3$）**：
+  $L_{33} = \sqrt{A_{33} - L_{31}^2 - L_{32}^2} = \sqrt{10 - 0^2 - 1^2} = \mathbf{3}$。
+
+得到 $\mathbf{L} = \begin{bmatrix} 2 & 0 & 0 \\ 1 & 3 & 0 \\ 0 & 1 & 3 \end{bmatrix}$！心算验算 $\mathbf{L}\mathbf{L}^\top$，每一个元素都一字不差还原出原矩阵 $\mathbf{A}$！
 
 ---
 
@@ -180,6 +204,15 @@ $$\begin{aligned}
 \end{aligned}$$
 
 因此 **$\mathbf{S} \succ \mathbf{0}$ 严格对称正定**！这保证了我们在方向 B 把闭环系统凝聚到接触空间 $\mathbf{S}_{cc}$ 后，仍可直接对 $\mathbf{S}_{cc}$ 做无忧的 Cholesky 分解与稳健 ADMM/Anderson 求解。
+
+#### 🧮 手算小例子 3：用同一个 $3\times 3$ 矩阵秒懂 Schur 补降维！
+把上面例子的 $3\times 3$ 矩阵切成左上 $2\times 2$ 块（假想为“双边关节” $\mathbf{A}_{11}$）和右下 $1\times 1$ 块（假想为“接触点” $D$）：
+$$\mathbf{A}_{11} = \begin{bmatrix} 4 & 2 \\ 2 & 10 \end{bmatrix}, \quad \mathbf{B} = \begin{bmatrix} 0 \\ 3 \end{bmatrix}, \quad D = 10$$
+1. 前面已经算过左上块的 Cholesky 因子 $\mathbf{L}_1 = \begin{bmatrix} 2 & 0 \\ 1 & 3 \end{bmatrix}$；
+2. 解下三角方程 $\mathbf{L}_1 \mathbf{y} = \mathbf{B}$：$2y_1 = 0 \implies y_1 = 0$；$1\cdot 0 + 3y_2 = 3 \implies y_2 = 1$，得 $\mathbf{y} = [0, 1]^\top$；
+3. 算出 $1\times 1$ Schur 补：
+   $$S = D - \mathbf{y}^\top \mathbf{y} = 10 - (0^2 + 1^2) = \mathbf{9}$$
+**惊人的呼应**：回头看手算例子 2 中的 $L_{33} = 3$——$L_{33}^2 = \mathbf{9}$ 正好就是 $S$！本质上，**Cholesky 分解每消去一列，剩下的右下角子矩阵就是当前的 Schur 补！** 方向 B 的双边 Schur 凝聚就是“先把 228 个线性闭环一次性消元打包，只留 24 维接触 Schur 补做非线性迭代”！
 
 ---
 

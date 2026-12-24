@@ -1,6 +1,7 @@
 # 4.2 原创 SOTA：Warp-Parallel SRA-MP-NCP 完整推导与实证分析
 
-> **前置要求**：已掌握 [1.1 条件数与 Schur 补](../01-foundations/01-linear-algebra-and-conditioning.md)、[1.4 GPU Warp 协同](../01-foundations/04-gpu-architecture-and-roofline.md)、[2.3 摩擦接触 NCP](../02-core-solvers/03-contact-ncp-coulomb-and-admm.md)、[2.4 Anderson / Ruiz / MP-IR](../02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md) 及 [4.1 Kamino](01-kamino-closed-loop-explained.md)。
+> **前置要求**：已掌握 [1.1 条件数与 Schur 补](../01-foundations/01-linear-algebra-and-conditioning.md)、[1.4 GPU Warp 协同](../01-foundations/04-gpu-architecture-and-roofline.md)、[1.5 三维刚体与雅可比](../01-foundations/05-3d-rotations-rigid-body-and-jacobians.md)、[1.6 稀疏 Cholesky 与 Warp 原语](../01-foundations/06-sparse-matrices-and-gpu-data-structures.md)、[2.3 摩擦接触 NCP](../02-core-solvers/03-contact-ncp-coulomb-and-admm.md)、[2.4 Anderson / Ruiz / MP-IR](../02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md) 及 [4.1 Kamino](01-kamino-closed-loop-explained.md)。
+> **💡 零基础一句话看懂本篇四大招数**：① 252 个约束里 228 个是纯线性双边关节，先把它们用 Schur 补一次性精确打包消元，只留 24 维接触做迭代（计算量直降 110 倍！）；② 给 24 维矩阵做“保圆锥块各向同性 Ruiz 平衡”，同一接触点 3 方向同倍率缩放，既抚平病态又绝对不压扁 3D 库仑圆锥；③ 用一整束 32 个 GPU 线程（1 Warp）协同照顾 1 个世界，把 `Anderson(4)` 塞进寄存器秒解；④ 遇上极端质量比或奇异闭环时，复用现成 Cholesky 因子做 1–3 步迭代精修（MP-IR / Sparse P-BIR），把闭环误差再压低 10–60 倍！
 > **查新去重结论**：2024–2026 文献检索确认，`OSQP`/`PROXQP` 的逐行 Ruiz 会破坏 3D 库仑摩擦锥，Kamino 仅有全维 `LOX-Anderson(1)`；目前**无任何已发表 GPU 闭环刚体接触求解器**融合了 **(1) 精确双边 Schur 凝聚 ($252 \to 24$)**、**(2) 保 3D 库仑锥块各向同性 Ruiz 平衡**、**(3) 32-Lane Warp 协同单核寄存器 `Anderson(4)`** 与 **(4) 复用 FP32 $L_b$ 的按需 1 步 FP64 双边精修**。
 
 ---
@@ -115,5 +116,15 @@ $$\mathbf{E} = \operatorname{diag}\big(e_0 \mathbf{I}_3,\; e_1 \mathbf{I}_3,\; \
 | Kamino FP32 基线 | `3.47e-03` | — | `3.47e-03` | 1.0× |
 | 纯 FP32 `SRA-Ruiz + AA(4)` (80 it) | `2.61e-03` | **`2.42e-07`** | `2.61e-03` | 1.3×（接触已到极限，误差全卡在双边！） |
 | **+ 按需 1 步 FP64 双边精修（复用 FP32 $L_b$）** | **`5.65e-05`** | **`2.42e-07`** | **`5.65e-05`** | **61.4×（双边骤降 46.2×，零 FP64 分解！）** |
+
+---
+
+## 6. 阶段三实机引擎延伸：跨 9 款真实 `Newton 1.10 / Kamino` 机制与 `Sparse P-BIR`
+在实机接入 `Newton 1.10 / Kamino` 时，我们进一步发现了 `DR_LEGS` 闭环块 $\operatorname{cond}(\mathbf{D}_{bb}) = 4.28\times 10^{12}$ 导致的近端软化偏差，并提出仅需复用现成稀疏 Cholesky 因子跑 3 步的 **`Sparse P-BIR(3)`（稀疏近端双边迭代精修）**：
+- 在 `DR_LEGS` 1024 世界达到 **`144.0k sps`**（**`7.00×` PADMM / `1.74×` LOX**），同时闭环漂移压至 **`0.004–0.006 mm`**（比 PADMM 的 `0.012 mm` 还紧 **2–3×**！）；
+- 在每世界 **超过 100 个嵌套闭环** 的旗舰机制 `Earworm Stewart+Hoberman Flowers` 上，闭环漂移骤降 **`7.31×`**（`1.762 → 0.241 mm`）；
+- 在 `ANYmal D` 1024 世界（PADMM 消耗 `17.1 GB` 直接 OOM！）上以 `4.05 ms`（`253.2k sps`）稳定运行且双边残差骤降 **`14.5×`**。
+
+完整收敛证明与全部 9 款真实机器人对比表见 [阶段三 33 数据集实机 SOTA 报告](../06-research-reports/04-phase3-live-engine-33-dataset-sota.md)。
 
 > **进入第五模块（方向 C）**：[5.1 MuJoCo Warp 与 InstantMimic 系统剖析](../05-domain-c-gpu-rl-physics/01-mujoco-warp-and-instantmimic-explained.md)

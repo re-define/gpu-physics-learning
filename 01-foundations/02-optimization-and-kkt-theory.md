@@ -24,6 +24,10 @@ $$f(\mathbf{x}_k + \mathbf{d}) = f(\mathbf{x}_k) + \nabla f(\mathbf{x}_k)^\top \
 
 ## 2. 牛顿法、阻尼线搜索与局部二次收敛证明
 
+> **💡 一句话直觉：梯度下降 vs 牛顿法**
+> - **梯度下降（一阶法）** 像蒙着眼睛在山谷里摸黑下山：只知道脚下哪边朝下（一阶导数），于是每次小心翼翼迈一小步，遇上狭长峡谷会左右来回撞墙；
+> - **牛顿法（二阶法）** 则带了一台地形雷达：不仅测出脚下坡度（梯度 $\mathbf{g}_k$），还测出了脚下山谷的**弯曲曲率（Hessian $\mathbf{H}_k$）**，直接把山谷拟合成一个光滑二次碗，**一步跳到碗底！** 如果原函数本来就是二次函数，牛顿法真正只需 **1 步直达终点**！
+
 ### 2.1 牛顿方向是怎么推出来的？
 直接对二阶泰勒展开的二次代理模型 $q_k(\mathbf{d}) = f(\mathbf{x}_k) + \mathbf{g}_k^\top \mathbf{d} + \frac{1}{2}\mathbf{d}^\top \mathbf{H}_k \mathbf{d}$ 关于 $\mathbf{d}$ 求导并令其为 $\mathbf{0}$：
 
@@ -63,6 +67,14 @@ $$\|\mathbf{x}_{k+1} - \mathbf{x}^*\| \le C \|\mathbf{x}_k - \mathbf{x}^*\|^2$$
 5. 在 $\mathbf{x}^*$ 邻域内 $\|\mathbf{H}(\mathbf{x}_k)^{-1}\| \le 2\|\mathbf{H}(\mathbf{x}^*)^{-1}\|$ 有界，令 $C = L\|\mathbf{H}(\mathbf{x}^*)^{-1}\|$，证毕！
 
 > **直觉震撼**：如果误差为 $10^{-1}$，二次收敛只需 **4 步**就会变成 $10^{-2} \to 10^{-4} \to 10^{-8} \to 10^{-16}$（有效数字每步翻倍！）。这就是为什么 MuJoCo Warp 的牛顿求解器在 Unitree G1 上中位数只需 **3 步迭代**！
+>
+> #### 🧮 手算小例子 1：用牛顿法求 $\sqrt{2}$（解 $f(x) = x^2 - 2 = 0$，肉眼见证有效数字翻倍！）
+> 迭代公式 $x_{k+1} = x_k - \frac{f(x_k)}{f'(x_k)} = x_k - \frac{x_k^2 - 2}{2x_k} = \frac{1}{2}\left(x_k + \frac{2}{x_k}\right)$，从粗糙初值 $x_0 = 1.5$ 出发：
+> - $x_1 = \frac{1}{2}(1.5 + 2/1.5) = \mathbf{1.41}66667$（误差 $2.45\times 10^{-3}$，2 位准确）
+> - $x_2 = \frac{1}{2}(x_1 + 2/x_1) = \mathbf{1.41421}57$（误差 $2.12\times 10^{-6}$，**5 位准确！**）
+> - $x_3 = \frac{1}{2}(x_2 + 2/x_2) = \mathbf{1.41421356237}47$（误差 $1.59\times 10^{-12}$，**11 位准确！**）
+> 仅仅 3 步就打穿了 FP32 全部精度、直逼 FP64 极限！
+>
 > 同时注意第 1 步推导的副产品：在距离解还远（$\|\mathbf{e}_k\|$ 很大）的早期牛顿步，精确求解 $\mathbf{H}_k \mathbf{d}_k = -\mathbf{g}_k$ 到 $10^{-6}$ 完全是浪费！只需让内层线性残差满足 $\|\mathbf{H}_k \mathbf{d}_k + \mathbf{g}_k\| \le \eta_k \|\mathbf{g}_k\|$（即 **Inexact Newton / Eisenstat-Walker 准则**，要求 $\eta_k = O(\|\mathbf{g}_k\|)$ 即可保持二次收敛！），这就是我们方向 A 中 **接触拓扑感知 Eisenstat-Walker** 省下 50% 以上迭代的理论根基。
 
 ---
@@ -113,6 +125,17 @@ $$\min_{\mathbf{x}} \max_{\boldsymbol{\nu},\; \boldsymbol{\lambda} \ge \mathbf{0
 
 > **为什么物理仿真中的拉格朗日乘子就是“约束反力”？**
 > 当两个物体未接触（间隙 $g = -c > 0$），互补松弛强制接触力 $\lambda = 0$；当接触发生（$g = 0$），才允许产生非负推力 $\lambda \ge 0$；一旦物体要分离，推力不能为负（不能粘连）。**KKT 条件和 Signorini 刚体接触定律在数学上是完全同构的！**
+
+#### 🧮 手算小例子 2：一块砖落在地板上——30 秒验算全部 4 条 KKT 条件！
+设砖块高度为 $z$，地板在 $z = 0$（不可穿透约束 $z \ge 0$，即不等式 $c(z) = -z \le 0$）。没有地板阻挡时，砖块在惯性和重力下本想落到自由预测位置 $z_{\text{free}}$，于是隐式动力学要求解：
+$$\min_{z \in \mathbb{R}} \frac{1}{2}m(z - z_{\text{free}})^2 \qquad \text{s.t.} \quad -z \le 0$$
+写出拉格朗日函数 $\mathcal{L}(z, \lambda) = \frac{1}{2}m(z - z_{\text{free}})^2 + \lambda(-z)$，套用 4 条 KKT 条件：
+1. 平稳性：$\frac{\partial \mathcal{L}}{\partial z} = m(z - z_{\text{free}}) - \lambda = 0 \implies \lambda = m(z - z_{\text{free}})$；
+2. 原始可行：$z \ge 0$；3. 对偶可行：$\lambda \ge 0$；4. 互补松弛：$\lambda z = 0$。
+
+试两个具体数字（取 $m = 2\text{ kg}$）：
+- **情况 A（砖块还在空中，$z_{\text{free}} = +3\text{ m}$）**：假设 $\lambda = 0 \implies z^* = z_{\text{free}} = +3 \ge 0$，检验 $\lambda^* z^* = 0\times 3 = 0$，4 条全部满足！地板不施加任何力。
+- **情况 B（砖块本该砸穿地板到 $z_{\text{free}} = -0.5\text{ m}$）**：若 $\lambda = 0$ 会导致 $z = -0.5 < 0$（穿模违背可行性！），因此只能激活约束 $z^* = 0$，由平稳性解出 $\lambda^* = 2(0 - (-0.5)) = \mathbf{+1.0 > 0}$（地板刚好向上提供 $+1.0$ 托举冲量把砖块稳稳接在地面！）。
 
 ---
 

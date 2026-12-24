@@ -1,6 +1,7 @@
 # 5.1 MuJoCo Warp 与 InstantMimic：强化学习物理引擎原理与系统剖析
 
-> **前置要求**：已掌握 [1.2 牛顿法](../01-foundations/02-optimization-and-kkt-theory.md)、[1.3 约简坐标动力学](../01-foundations/03-computational-mechanics-basics.md) 与 [1.4 GPU 融合与 CUDA Graph](../01-foundations/04-gpu-architecture-and-roofline.md)。
+> **前置要求**：已掌握 [1.2 牛顿法](../01-foundations/02-optimization-and-kkt-theory.md)、[1.3 约简坐标动力学](../01-foundations/03-computational-mechanics-basics.md)、[1.4 GPU 融合与 CUDA Graph](../01-foundations/04-gpu-architecture-and-roofline.md) 与 [1.9 强化学习 PPO 与 PD 控制基础](../01-foundations/09-rl-ppo-and-pd-control-basics.md)。
+> **💡 零基础一句话直觉**：在 RL 训练里物理引擎每秒要跑几十万帧，每一步只花几毫秒！`MuJoCo Warp` 把接触改写成光滑无约束凸优化让 35 维人形机器人中位数 3 步牛顿就收敛，而 `InstantMimic` 把原本分散的几十个 Python/PyTorch 小核全部焊死成 GPU 融合内核 + CUDA Graph，彻底扫清 CPU 启动瓶颈！
 > **阅读目标**：零基础看懂物理强化学习（PPO 动作模仿）与物理引擎如何交互；**完整推导 MuJoCo / MuJoCo Warp 独树一帜的“原始空间无约束凸优化接触求解器”**（为什么它没有对偶 Delassus 矩阵，而是直接解一个 $n_v \times n_v$ 的高斯-牛顿系统 $\mathbf{H} = \mathbf{M} + \mathbf{J}_a^\top \mathbf{D}_a \mathbf{J}_a$？）；并理解 **InstantMimic（SIGGRAPH Asia 2026）** 如何靠 GPU 原生算子融合把单技能训练压到 **1.5–4.5 秒**。
 
 ---

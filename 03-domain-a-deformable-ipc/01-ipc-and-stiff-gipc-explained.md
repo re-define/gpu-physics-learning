@@ -1,6 +1,7 @@
 # 3.1 IPC 与 Stiff-GIPC 核心算法与完整数学推导
 
-> **前置要求**：已掌握 [1.2 牛顿法](../01-foundations/02-optimization-and-kkt-theory.md)、[1.3 隐式欧拉变分等价与 FEM](../01-foundations/03-computational-mechanics-basics.md)、[2.1 PCG](../02-core-solvers/01-pcg-lanczos-and-deflation.md) 与 [2.2 Schwarz 预条件](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md)。
+> **前置要求**：已掌握 [1.2 牛顿法](../01-foundations/02-optimization-and-kkt-theory.md)、[1.3 隐式欧拉变分等价与 FEM](../01-foundations/03-computational-mechanics-basics.md)、[1.6 稀疏矩阵与 BSR](../01-foundations/06-sparse-matrices-and-gpu-data-structures.md)、[1.7 碰撞检测与 CCD](../01-foundations/07-collision-detection-bvh-and-ccd.md)、[2.1 PCG](../02-core-solvers/01-pcg-lanczos-and-deflation.md) 与 [2.2 Schwarz 预条件](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md)。
+> **💡 零基础一句话直觉**：IPC 把物体之间加上一层“越贴近斥力越趋近无穷大”的光滑空气垫（对数屏障），再配上“沿轨迹严查不许瞬移穿墙”的雷达（CCD），从而在数学上绝对杜绝穿模；而 `Stiff-GIPC` 把极硬刚体、布料、软体全部统一到同一套 GPU 矩阵求解框架里。
 > **阅读目标**：透彻理解现代无穿透接触仿真的基石 **IPC（Li et al., SIGGRAPH 2020）** 以及 GPU 高刚度刚柔耦合标杆 **Stiff-GIPC（Huang et al., SIGGRAPH 2025）** 的全部核心方程与证明，包括对数屏障的 $C^2$ 连续性验证、ABD 仿射体动力学、CE-MAS、**三次应变限制的 6 个解析特征值与天然全局凸性完整推导**，以及对称 SRBK SpMV。
 
 ---

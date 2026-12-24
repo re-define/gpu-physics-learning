@@ -1,6 +1,7 @@
 # 3.2 原创 SOTA：Ritz-Cheb-IPC 完整推导与 GPU 实证剖析
 
-> **前置要求**：已掌握 [1.4 GPU Roofline](../01-foundations/04-gpu-architecture-and-roofline.md)、[2.1 PCG/Lanczos/谱消元](../02-core-solvers/01-pcg-lanczos-and-deflation.md)、[2.2 Schwarz 与 Chebyshev](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) 及 [3.1 Stiff-GIPC](01-ipc-and-stiff-gipc-explained.md)。
+> **前置要求**：已掌握 [1.4 GPU Roofline](../01-foundations/04-gpu-architecture-and-roofline.md)、[1.6 稀疏矩阵与 GPU 原语](../01-foundations/06-sparse-matrices-and-gpu-data-structures.md)、[1.8 浮点数与稳定性](../01-foundations/08-floating-point-and-numerical-stability.md)、[2.1 PCG/Lanczos/谱消元](../02-core-solvers/01-pcg-lanczos-and-deflation.md)、[2.2 Schwarz 与 Chebyshev](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) 及 [3.1 Stiff-GIPC](01-ipc-and-stiff-gipc-explained.md)。
+> **💡 零基础一句话看懂本篇四大招数**：① 刚撞上时别急着精算（`CA-EW` 省前期步数）；② 记住上一轮最难搞的 6 个整体变形方向直接消掉（`Lanczos-Ritz` 零成本提速）；③ 用“先全局高频平滑 + 局部块求解 + 精确粗网格”对称三明治取代漏风的非重叠块（`Cheb-V-MAS` 暴降残差）；④ 把 GPU 里的同步点压到极致（单归约流水线 PCG / 实机零同步原子乒乓 PCG），让数据死死待在 L2 缓存里！
 > **查新去重结论**：2024–2026 文献检索确认，目前尚无任何 GPU-IPC 论文将 **(1) 跨牛顿零额外 SpMV 的 Lanczos-Ritz 谱消元**、**(2) `Cheb-V-MAS` 乘性两层预条件**、**(3) 接触拓扑感知 Eisenstat-Walker** 与 **(4) Blackwell L2 驻留 FP32 单归约流水线 PCG + 外层 FP64 残差精修** 结合用于动态接触刚柔耦合仿真。
 
 ---
@@ -122,5 +123,10 @@ $$\mathbf{x}_{k+1} = \mathbf{x}_k + \alpha_k \mathbf{p}_k, \qquad \mathbf{r}_{k+
 ### 3.3 两个极其宝贵的硬件-数值洞察（诚实边界）
 1. **FP32 L2 甜蜜点 vs FP64 DRAM 带宽墙**：流水线 PCG 需多维护 5 个辅助向量（共 10 向量）。在 FP32 下 10 向量仅占 **5.4 MB**，完全装进 **48 MB L2 Cache**，故提速 **1.22×–1.29×**；但在 FP64 下 10 向量读写流量翻倍并叠加 ~64 MB 矩阵击穿 L2 落入 DRAM 带宽受限区，反而变慢 13%。
 2. **长迭代漂移与 MP-IR 的天作之合**：由于流水线 PCG 把 $\mathbf{u}, \mathbf{w}$ 也改成增量递推，FP32 下 $K=300$ 时舍入误差累积导致爆炸至 `7.52e+2`。而当我们将 **L2 驻留 FP32 流水线 PCG** 作为 **外层 FP64 MP-IR** 的内层求解器（每 25–50 步做一次 FP64 精确残差刷新），既**彻底杜绝漂移**，又拿满 **2.86×** 的硬件加速与 FP64 级精确收敛！
+
+---
+
+## 4. 阶段三实机编译延伸（全 6/6 SIGGRAPH 2025 `Stiff-GIPC` 场景 + 7 种异形几何）
+在完成上述原型验证后，我们将**零同步原子乒乓归约 + 设备端早停冻结（`Zero-Sync Atomic Ping-Pong / Device-Freeze`）**直接写入编译后的 C++/CUDA `Stiff-GIPC` 源码，在全部 **6/6 官方场景**实现 100% 胜率（PCG 几何均值 **`1.32×`**、最高 **`1.73×`**，整帧几何均值 **`1.18×`**、最高 **`1.46×`**）；并将全 GPU 原生 **`Exact-SPD FP64 Cheb(2)/1-Sweep V-Cycle`** 扩展验证至 7 种异形几何与 $10^7$ 对比度（几何均值 **`7.92×` vs 同步 MAS / `1.49×` vs 零同步 MAS**）。完整原理与跨 13 数据集实测见 [阶段三 33 数据集实机 SOTA 报告](../06-research-reports/04-phase3-live-engine-33-dataset-sota.md)。
 
 > **进入第四模块（方向 B）**：[4.1 Kamino 闭环多刚体动力学与 GPU 并行架构](../04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md)
