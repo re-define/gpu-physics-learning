@@ -1,132 +1,143 @@
-# 3.2 原创 SOTA：Ritz-Cheb-IPC 完整推导与 GPU 实证剖析
+# 3.2 相邻 Newton 步的线性系统能复用什么
 
-> **前置要求**：已掌握 [1.4 GPU Roofline](../01-foundations/04-gpu-architecture-and-roofline.md)、[1.6 稀疏矩阵与 GPU 原语](../01-foundations/06-sparse-matrices-and-gpu-data-structures.md)、[1.8 浮点数与稳定性](../01-foundations/08-floating-point-and-numerical-stability.md)、[2.1 PCG/Lanczos/谱消元](../02-core-solvers/01-pcg-lanczos-and-deflation.md)、[2.2 Schwarz 与 Chebyshev](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) 及 [3.1 Stiff-GIPC](01-ipc-and-stiff-gipc-explained.md)。
-> **💡 零基础一句话看懂本篇四大招数**：① 刚撞上时别急着精算（`CA-EW` 省前期步数）；② 记住上一轮最难搞的 6 个整体变形方向直接消掉（`Lanczos-Ritz` 零成本提速）；③ 用“先全局高频平滑 + 局部块求解 + 精确粗网格”对称三明治取代漏风的非重叠块（`Cheb-V-MAS` 暴降残差）；④ 把 GPU 里的同步点压到极致（单归约流水线 PCG / 实机零同步原子乒乓 PCG），让数据死死待在 L2 缓存里！
-> **查新去重结论**：2024–2026 文献检索确认，目前尚无任何 GPU-IPC 论文将 **(1) 跨牛顿零额外 SpMV 的 Lanczos-Ritz 谱消元**、**(2) `Cheb-V-MAS` 乘性两层预条件**、**(3) 接触拓扑感知 Eisenstat-Walker** 与 **(4) Blackwell L2 驻留 FP32 单归约流水线 PCG + 外层 FP64 残差精修** 结合用于动态接触刚柔耦合仿真。
+[3.1](01-ipc-and-stiff-gipc-explained.md) 给出了可行的 Newton 迭代。一次物理步可能要解一串 $A_j d_j=-g_j$。下标 $j$ 代表外层 Newton 步， $k$ 代表内层 Krylov 迭代。本章把这串方程拆成四个问题，依次讨论停止条件、子空间复用、预处理和全局归约。
 
----
+| 问题 | 可用信息 | 仍须计算 |
+|---|---|---|
+| 内层解多准 | 外层梯度和接触集变化 | 当前真实线性残差、下降性与 CCD |
+| 初值如何选 | 上一个系统的 Ritz 方向 | 用新矩阵建立小系统 |
+| 如何降低迭代数 | 网格分组、粗空间、谱估计 | 当前层级系数与平滑代价 |
+| 怎样降低每轮等待 | 可同时归约的两个点积 | 设备依赖、附加向量与精度检查 |
 
-## 1. 整体协同架构：四重加速的乘数级叠加
+## 1. 先确定何时停止
 
-```mermaid
-flowchart TD
-    NK["牛顿步 k: 活跃 IPC 接触集变化 (25%→1% churn)"] --> EW["1. 接触拓扑感知 Eisenstat-Walker<br/>接触剧变期放宽 η_k ≥ 2e-2; 稳定后二次收紧至 1e-6"]
-    EW --> DEF["2. 跨牛顿 Lanczos-Ritz 谱消元 (r=6)<br/>用上步免费提取的 U_k 投影 x_0 = U E⁻¹ Uᵀ b 抹除最慢模态"]
-    DEF --> PCG["3. L2 驻留 FP32 单归约流水线 PCG + 外层 FP64 MP-IR<br/>9 launches/2 dots → 4 launches/1 dot + 周期残差精修"]
-    PCG --> PREC["4. Cheb-V-MAS 对称两层预条件<br/>Chebyshev 平滑 + 局部块逆 + FP64 精确粗解"]
-    PCG -->|"零额外 SpMV 提取三对角 T_m 最小 r 个 Ritz 向量"| NEXT["传递 U_{k+1} 至牛顿步 k+1"]
+令 $g_j=\nabla E(x_j)$。若 $A_j$ 是真实 Hessian，非精确 Newton 步要求
+
+$$
+\Vert A_jd_j+g_j\Vert_2\le\eta_j\Vert g_j\Vert_2,\qquad 0\le\eta_j<1 .
+$$
+
+在解附近，若 Hessian 局部 Lipschitz、逆有界且接受整步，Taylor 展开给出
+
+```math
+\begin{aligned}
+g_{j+1}&=g_j+A_j d_j+O(\Vert d_j\Vert^2),\\[2pt]
+\Vert d_j\Vert &\le\Vert A_j^{-1}\Vert (1+\eta_j)\Vert g_j\Vert,\\[2pt]
+\Vert g_{j+1}\Vert &\le\eta_j\Vert g_j\Vert+O(\Vert g_j\Vert^2).
+\end{aligned}
 ```
 
----
+这解释了为什么 $\eta_j=O(\Vert g_j\Vert)$ 足以支持局部二次收敛。使用投影曲率时还要控制 $(\nabla^2E-A_j)d_j$，截断步长也会改变首阶项。参见 [1.2](../01-foundations/02-optimization-and-kkt-theory.md) 和 [Eisenstat–Walker 的强迫项选择](https://users.wpi.edu/~walker/Papers/forcing_terms%2CSISC_17%2C1996%2C16-32.pdf)。
 
-## 2. 核心数学推导
+下面是一种考虑接触数量的启发式规则，用来讨论强迫项的适用边界。设 $N_j$ 为活跃对数量， $\operatorname{clip}(v,l,u)=\min(u,\max(l,v))$。当 $j\ge1$ 且上一步梯度非零时，
 
-### 2.1 跨牛顿 Lanczos-Ritz 谱消元为何能扛住 25% 活跃接触生灭？
-直觉上容易产生一个疑问：相邻两个牛顿步之间，IPC 活跃接触对集合发生了高达 15%–25% 的生灭变化，接触矩阵从 $\mathbf{A}_k = \mathbf{A}_{\text{elastic}} + \mathbf{A}_{c,k}$ 变成了 $\mathbf{A}_{k+1} = \mathbf{A}_{\text{elastic}} + \mathbf{A}_{c,k+1}$，上一步提取的 Ritz 向量 $\mathbf{U}_k$ 还会有效吗？
+```math
+\begin{aligned}
+c_j&=\frac{|N_j-N_{j-1}|}{\max(N_{j-1},1)},\\[2pt]
+e_j&=\operatorname{clip}\left(0.9\frac{\Vert g_j\Vert^2}{\Vert g_{j-1}\Vert^2},10^{-6},0.05\right),\\[2pt]
+\eta_j&=\begin{cases}
+\max(0.02,e_j),&c_j>0.05,\\[2pt]
+e_j,&c_j\le0.05 .
+\end{cases}
+\end{aligned}
+```
 
-**摄动理论分析（Weyl / Davis-Kahan 定理视角）**：
-- 活跃接触变化 $\Delta \mathbf{A}_c = \mathbf{A}_{c,k+1} - \mathbf{A}_{c,k}$ 集中在少数接触边界节点上，对应的是**局部高频刚度微扰（大特征值端）**，且其总秩远小于网格总自由度 $3N$；
-- 而真正拖慢 `Cheb-V-MAS` 收敛的瓶颈模态是**全局低频软硬耦合弯曲与刚体近似零空间模态（最小特征值端 $\lambda_1, \dots, \lambda_r$）**，它们由底层弹性网格 $\mathbf{A}_{\text{elastic}}$ 与宏观几何骨架主导，跨牛顿步几乎不变！
-- 更关键的是，我们在步骤 $k+1$ **用新矩阵 $\mathbf{A}_{k+1}$ 重新计算了精确的 $\mathbf{W} = \mathbf{A}_{k+1}\mathbf{U}_k$ 和 $\mathbf{E} = \mathbf{U}_k^\top \mathbf{W}$**（只需 $r=6$ 次 SpMV 和一次 $6\times 6$ 求逆！）。无论 $\mathbf{U}_k$ 是精确特征向量还是近似子空间，只要 $\mathbf{U}_k$ 列满秩，Galerkin 投影
-  $$\mathbf{x}_0 = \mathbf{U}_k (\mathbf{U}_k^\top \mathbf{A}_{k+1}\mathbf{U}_k)^{-1} \mathbf{U}_k^\top \mathbf{b}_{k+1}$$
-  **在数学上严格保证在 $\mathbf{A}_{k+1}$-能量范数下取得子空间 $\operatorname{span}(\mathbf{U}_k)$ 内的绝对最优逼近**，永不发散！随后在步骤 $k+1$ 结束后，把旧 $\mathbf{U}_k$ 与本步新提取的 $\mathbf{U}_{\text{new}}$ 合并为 $2r$ 维候选空间，做一次微型 $12\times 12$ Rayleigh-Ritz 精选，动态追踪不断演化的接触拓扑！
+当外层已收敛时直接停止。第一步没有前一梯度，需另给初始容差。若梯度缩小为上一轮的十分之一， $e_j=0.009$，触发门限时放宽到 $0.02$。固定下限意味着无法从这条规则推出渐近二次收敛。另一个缺陷是两组完全不同的 100 个接触对给出 $c_j=0$。若有稳定的图元编号，可另算 $1-|\mathcal C_j\cap\mathcal C_{j-1}|/|\mathcal C_j\cup\mathcal C_{j-1}|$，两集合均空时规定为零。比较集合也要付出排序或查询代价。
 
-### 2.2 接触拓扑感知 Eisenstat-Walker（CA-EW）
-回顾 [1.2 节](../01-foundations/02-optimization-and-kkt-theory.md) 的非精确牛顿理论：只需令第 $k$ 步牛顿的线性相对残差容差满足 $\eta_k \le \gamma \left(\frac{\|\mathbf{g}_k\|}{\|\mathbf{g}_{k-1}\|}\right)^2$，外层牛顿依然保持二次收敛。
+## 2. 带到下一步的是基向量
 
-但在 IPC 仿真中，前两步活跃接触集正在剧烈翻洗，此时哪怕梯度范数下降较快，把线性方程解得很精也毫无意义（因为下一步接触集一变，当前牛顿步就被 CCD 截断了）。因此我们定义**接触拓扑变化率** $\delta_c^{(k)} = \frac{|n_c^{(k)} - n_c^{(k-1)}|}{\max(n_c^{(k-1)}, 1)}$ 并设定门控强迫项：
+[2.1](../02-core-solvers/01-pcg-lanczos-and-deflation.md) 从 CG 系数还原 Lanczos 三对角矩阵。在预条件坐标中选取若干小 Ritz 值对应的向量，再映回物理坐标，得到旧基 $U\in\mathbb R^{n\times r}$。基的存储、恢复与正交化都有成本。
 
-$$\eta_k = \begin{cases}
-\max\left(2\times 10^{-2},\; \eta_k^{\text{EW}}\right), & \text{若 } \delta_c^{(k)} > 5\% \text{（接触拓扑剧变期，拒绝过求解！）} \\
-\operatorname{clip}\left(0.9 \left(\dfrac{\|\mathbf{g}_k\|_2}{\|\mathbf{g}_{k-1}\|_2}\right)^2,\; 10^{-6},\; 0.05\right), & \text{接触稳定期，二次收紧至精确解}
-\end{cases}$$
+固定当前系统 $Ax=b$，此处 $x$ 是 Newton 方向的近似， $b=-g_j$。假设当前 $A$ 对称正定、 $U$ 列满秩。给定初猜 $\bar x$，沿旧基令 $x_0=\bar x+Uc$。强制新残差与旧基正交，
 
-### 2.3 Ghysels–Vanroose 单归约流水线 PCG 逐步代数推导！
-传统零同步 GPU PCG 每步必须做 **2 次相互依赖的全局点积归约**（先算 $\mathbf{p}_k^\top \mathbf{A}\mathbf{p}_k$ 才能更新 $\mathbf{r}_{k+1}$ 和 $\mathbf{z}_{k+1}$，然后才能算 $\mathbf{r}_{k+1}^\top \mathbf{z}_{k+1}$），全步共需 **9 次 Kernel 启动**。
+```math
+\begin{aligned}
+0&=U^T(b-A\bar x-AUc),\\[2pt]
+W&=AU,\qquad E_c=U^TW,\\[2pt]
+E_c\,c&=U^T(b-A\bar x).
+\end{aligned}
+```
 
-如何通过**纯代数等价重排**，把两次全局归约合并为 **1 次**、把 9 次 Kernel 启动压缩为 **4 次**？下面逐步推导 **Ghysels–Vanroose (2014) 流水线 PCG**！
+$z^TE_c z=(Uz)^TA(Uz)\gt 0$ 对非零 $z$ 成立，故小系统可用 Cholesky 解。取 $r=6$ 时要算六列 $AU$，可用一次多右端乘法共享矩阵读取。若沿用旧的 $E_{\rm old}$，留下的投影残差为 $(I-E_cE_{\rm old}^{-1})U^T(b-A\bar x)$，通常非零。
 
-#### 第一步：引入辅助预条件与矩阵乘向量
-在标准 PCG 中记 $\mathbf{u}_k := \mathbf{M}^{-1}\mathbf{r}_k$（即原 $\mathbf{z}_k$），额外定义同步跟踪的向量：
+**反例。** 原矩阵 $\operatorname{diag}(1,100)$ 加一个秩一更新 $200e_1e_1^T$ 后变为 $\operatorname{diag}(201,100)$。旧最小特征向量 $e_1$ 现在对应最大特征值。局部接触变化秩低，仍可能改变最慢方向。应检查当前能量下降、基的相关性和构建开销，参见[自伴系统的子空间复用](https://arxiv.org/abs/1208.0264)。
 
-$$\mathbf{w}_k := \mathbf{A}\mathbf{u}_k, \qquad \mathbf{m}_k := \mathbf{M}^{-1}\mathbf{w}_k, \qquad \mathbf{n}_k := \mathbf{A}\mathbf{m}_k$$
+只做上述初值校正后，普通 PCG 可能重新引入旧方向。若要持续消元，可用
 
-以及对应的搜索方向辅助递推序列（记 $\mathbf{s}_k := \mathbf{A}\mathbf{p}_k,\; \mathbf{q}_k := \mathbf{M}^{-1}\mathbf{s}_k,\; \mathbf{z}_k := \mathbf{A}\mathbf{q}_k$）：
+$$
+P=I-UE_c^{-1}W^T,\qquad U^TAP=0,\qquad B=P B_0 P^T .
+$$
 
-$$\mathbf{p}_k = \mathbf{u}_k + \beta_k \mathbf{p}_{k-1} \implies \begin{cases}
-\mathbf{s}_k = \mathbf{A}\mathbf{p}_k = \mathbf{w}_k + \beta_k \mathbf{s}_{k-1} \\
-\mathbf{q}_k = \mathbf{M}^{-1}\mathbf{s}_k = \mathbf{m}_k + \beta_k \mathbf{q}_{k-1} \\
-\mathbf{z}_k = \mathbf{A}\mathbf{q}_k = \mathbf{n}_k + \beta_k \mathbf{z}_{k-1}
-\end{cases}$$
+这里 $B_0$ 是原来的对称正定预条件作用。 $B$ 在全空间上仅半正定，但在残差子空间 $U^Tr=0$ 内有 $P^Tr=r$，因此 $r^TBr=r^TB_0r\gt 0$。每次额外投影需要内积与小系统求解，不能把初值校正的成本代入持续消元方案。
 
-#### 第二步：把分母 $\mathbf{p}_k^\top \mathbf{A}\mathbf{p}_k$ 用 $(\mathbf{r}_k, \mathbf{u}_k)$ 和 $(\mathbf{w}_k, \mathbf{u}_k)$ 提前表达！
-定义两个**在同一时刻全部已知**的内积（可放进**同一个融合 Kernel 一次性算完**！）：
+## 3. 在一次求解内固定预条件器
 
-$$\gamma_k := \mathbf{r}_k^\top \mathbf{u}_k, \qquad \delta_k := \mathbf{w}_k^\top \mathbf{u}_k = \mathbf{u}_k^\top \mathbf{A}\mathbf{u}_k$$
+将局部块求解、Chebyshev 平滑与粗层校正组合为一个两层预条件器。设 $D$ 是正定块对角近似， $L$ 是从粗到细的延拓， $A_c=L^T A L$。用 [2.2](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) 的根构造 $\omega_i$，先对误差施加 $F=\prod_i(I-\omega_iD^{-1}A)$。粗校正后再按相反顺序扫一遍。精确粗解时
 
-现在推导 $\mathbf{p}_k^\top \mathbf{A}\mathbf{p}_k$ 与 $\gamma_k, \delta_k$ 的精确恒等式！
-将 $\mathbf{u}_k = \mathbf{p}_k - \beta_k \mathbf{p}_{k-1}$ 代入 $\delta_k = \mathbf{u}_k^\top \mathbf{A}\mathbf{u}_k$ 并展开：
+$$
+T_c=I-L A_c^{-1}L^TA,\qquad
+I-B_0 A=F^{\ast_A}T_cF,\qquad F^{\ast_A}=A^{-1}F^TA .
+$$
 
-$$\delta_k = (\mathbf{p}_k - \beta_k \mathbf{p}_{k-1})^\top \mathbf{A}(\mathbf{p}_k - \beta_k \mathbf{p}_{k-1}) = \mathbf{p}_k^\top \mathbf{A}\mathbf{p}_k - 2\beta_k \underbrace{\mathbf{p}_k^\top \mathbf{A}\mathbf{p}_{k-1}}_{=\,0 \text{（A-共轭！）}} + \beta_k^2 \mathbf{p}_{k-1}^\top \mathbf{A}\mathbf{p}_{k-1}$$
+因 $T_c$ 是 $A$ 正交投影，有 $v^TA(I-B_0 A)v=\Vert T_cFv\Vert_A^2$。若对所有非零 $v$ 均有 $\Vert T_cFv\Vert_A\lt \Vert v\Vert_A$，就得到 $B_0\succ0$。谱上界估低、粗层奇异或内层按残差动态改变次数，均可能破坏所用推理。不同 Newton 步可更新层级，但下面的递推在**一次**线性求解内要求固定线性作用。
 
-由于上一步步长满足 $\alpha_{k-1} = \frac{\gamma_{k-1}}{\mathbf{p}_{k-1}^\top \mathbf{A}\mathbf{p}_{k-1}} \implies \mathbf{p}_{k-1}^\top \mathbf{A}\mathbf{p}_{k-1} = \frac{\gamma_{k-1}}{\alpha_{k-1}}$，且 $\beta_k = \frac{\gamma_k}{\gamma_{k-1}}$，代入最末项：
+## 4. 两个点积如何合成一次归约
 
-$$\beta_k^2 \mathbf{p}_{k-1}^\top \mathbf{A}\mathbf{p}_{k-1} = \beta_k \cdot \frac{\gamma_k}{\gamma_{k-1}} \cdot \frac{\gamma_{k-1}}{\alpha_{k-1}} = \frac{\beta_k}{\alpha_{k-1}} \gamma_k$$
+先只考虑固定正定预条件作用 $B$ 的情形，按 Ghysels 与 Vanroose 的方法推导，参见 [PETSc 的流水线 PCG 及原论文索引](https://petsc.org/release/manualpages/KSP/KSPPIPECG/)。这里 $\beta_k$ 指进入 $p_k$ 的系数，相当于 2.1 的 $\beta_{k-1}$。本节用 $z$ 表示另一辅助向量。
 
-移项解出 $\mathbf{p}_k^\top \mathbf{A}\mathbf{p}_k = \delta_k - \frac{\beta_k}{\alpha_{k-1}}\gamma_k$，从而**仅凭单次双点积 $(\gamma_k, \delta_k)$ 就能同时算出 $\beta_k$ 与 $\alpha_k$**：
+初始化 $r_0=b-Ax_0$、 $u_0=Br_0$、 $w_0=Au_0$。若残差已经达标，直接返回。在第 $k$ 步，以下两个标量都由当前向量决定，
 
-$$\beta_k = \frac{\gamma_k}{\gamma_{k-1}}, \qquad \alpha_k = \frac{\gamma_k}{\delta_k - \dfrac{\beta_k}{\alpha_{k-1}}\gamma_k}$$
+$$
+\gamma_k=r_k^T u_k,\qquad \delta_k=w_k^T u_k=u_k^T A u_k .
+$$
 
-#### 第三步：全部 4 个状态向量同步线性更新（融合为单个 GPU Kernel！）
-因为 $\mathbf{r}_{k+1} = \mathbf{r}_k - \alpha_k \mathbf{s}_k$，两边分别左乘 $\mathbf{M}^{-1}$ 与 $\mathbf{A}\mathbf{M}^{-1}$，立得：
+每个线程先计算两项局部乘积，再把二元组一起求和。为什么不必再等 $p_k$ 形成后才算 $p_k^TAp_k$？精确算术下 $p_k=u_k+\beta_k p_{k-1}$ 且 $p_k^TAp_{k-1}=0$。故对 $k\gt 0$，
 
-$$\mathbf{x}_{k+1} = \mathbf{x}_k + \alpha_k \mathbf{p}_k, \qquad \mathbf{r}_{k+1} = \mathbf{r}_k - \alpha_k \mathbf{s}_k, \qquad \mathbf{u}_{k+1} = \mathbf{u}_k - \alpha_k \mathbf{q}_k, \qquad \mathbf{w}_{k+1} = \mathbf{w}_k - \alpha_k \mathbf{z}_k$$
+```math
+\begin{aligned}
+\delta_k
+&=(p_k-\beta_k p_{k-1})^TA(p_k-\beta_k p_{k-1})\\[2pt]
+&=p_k^TAp_k+\beta_k^2\gamma_{k-1}/\alpha_{k-1},\\[2pt]
+\beta_k&=\gamma_k/\gamma_{k-1},\\[2pt]
+\alpha_k&=\frac{\gamma_k}{\delta_k-\beta_k\gamma_k/\alpha_{k-1}}.
+\end{aligned}
+```
 
-**单次迭代仅剩 4 个 GPU Kernel 启动（vs 标准零同步 9 个！）**：
-1. **融合预条件+双点积**：同时算 $\mathbf{m}_k = \mathbf{M}^{-1}\mathbf{w}_k$ 与 $\gamma_k = (\mathbf{r}_k, \mathbf{u}_k),\; \delta_k = (\mathbf{w}_k, \mathbf{u}_k)$；
-2. **单次 SpMV**：$\mathbf{n}_k = \mathbf{A}\mathbf{m}_k$；
-3. **融合 8 向量更新**：在一次全内存扫描内算出 $(\mathbf{z}, \mathbf{q}, \mathbf{s}, \mathbf{p})$ 并更新 $(\mathbf{x}, \mathbf{r}, \mathbf{u}, \mathbf{w})$；
-4. **单线程标量存档**：保存 $(\gamma_k, \alpha_k)$ 并清零规约槽位（零主机同步！）。
+首轮取 $\beta_0=0,\ \alpha_0=\gamma_0/\delta_0$。在归约进行期间，逻辑上可并行计算 $m_k=B w_k$、 $n_k=A m_k$。等待标量就绪后更新
 
----
+```math
+\begin{aligned}
+p_k&=u_k+\beta_kp_{k-1},&s_k&=w_k+\beta_ks_{k-1}=Ap_k,\\[2pt]
+q_k&=m_k+\beta_kq_{k-1}=Bs_k,&z_k&=n_k+\beta_kz_{k-1}=Aq_k,\\[2pt]
+x_{k+1}&=x_k+\alpha_kp_k,&r_{k+1}&=r_k-\alpha_ks_k,\\[2pt]
+u_{k+1}&=u_k-\alpha_kq_k,&w_{k+1}&=w_k-\alpha_kz_k .
+\end{aligned}
+```
 
-## 3. 实验结果与诚实的 Roofline / 数值漂移边界分析
+首轮直接用等号右边的第一项构造四个方向，不读取未初始化的数据。验证一条递推即可看清线性假设的作用， $Br_{k+1}=B(r_k-\alpha_ks_k)=u_k-\alpha_kq_k$。若 $B$ 每步变化，此等式一般失效。若持续投影或使用多层预处理，其内部还可能有额外归约。所谓单归约只指**这组 PCG 标量**。
 
-### 3.1 6 步非线性动态接触 IPC 序列（5,184 DOFs，活跃接触变化率 25%→0%，每步上限 400，末步目标 `1e-6`）
+## 5. 流水线的代价与停止条件
 
-| 刚度对比度 | 求解方法 | 总 PCG 迭代 | 各牛顿步迭代分布 | 末步真实残差 | 迭代削减 |
-| :---: | :--- | :---: | :--- | :---: | :---: |
-| **$10^5$** | 1. Stiff-GIPC 基线 (MAS + 固定容差冷启) | 2,400 | `[400, 400, 400, 400, 400, 400]` | `8.25e-01`（停滞） | 1.00× |
-| $10^5$ | 2. 已有方案: MAS + 标准 EW | 2,181 | `[321, 260, 400, 400, 400, 400]` | `8.25e-01`（停滞） | 1.10× |
-| $10^5$ | 3. Ours-A: Cheb-V-MAS + 固定容差 | 2,081 | `[226, 304, 371, 388, 392, 400]` | `2.15e-05` | 1.15× |
-| $10^5$ | 4. Ours-B: Cheb-V-MAS + CA-EW（无 Ritz） | 1,040 | `[ 95,  82, 101, 170, 192, 400]` | `2.15e-05` | 2.31× |
-| **$10^5$** | **6. Ours-FULL: Ritz(6) + Cheb-V-MAS + CA-EW** | **878** | **`[ 95,  71, 104, 100, 126, 382]`** | **`9.58e-07`（唯一达标!）** | **2.73×** |
-| **$10^6$** | 1. Stiff-GIPC 基线 (MAS) | 2,400 | `[400, 400, 400, 400, 400, 400]` | `3.47e+00`（发散） | 1.00× |
-| $10^6$ | 4. Ours-B: Cheb-V-MAS + CA-EW（无 Ritz） | 1,239 | `[136,  91, 148, 201, 263, 400]` | `8.35e-04` | 1.94× |
-| **$10^6$** | **6. Ours-FULL: Ritz(6) + Cheb-V-MAS + CA-EW** | **1,133** | **`[136,  97, 113, 161, 226, 400]`** | **`1.06e-04`（紧 32,736×!）** | **2.12×** |
+- **依赖。** 主机无需每轮读取标量时，设备仍要等归约完成。不同流能否重叠，取决于依赖和硬件资源。设备侧提前停止后要保护所有状态，防止已收敛世界再执行除法。
+- **存储。** 上面显式列出了 $x,r,u,w,p,s,q,z,m,n$ 十个向量。若全部独立存储， $n_{\rm dof}=135000$ 时 FP32 占 $10\times135000\times4=5.4$ MB，FP64 占 10.8 MB。容量估算无法证明缓存命中率，矩阵、索引与其他工作集也会竞争缓存。
+- **精度。** 递推中舍入误差会传播，分母还含两个接近量的差。出现非有限值、非正分母、停滞或候选收敛时，应从原始 $A,b$ 重算 $b-Ax$。必要时重建全部辅助量并重启。参见[舍入误差分析](https://arxiv.org/abs/1601.07068)。
+- **区分两种操作。** 残差替换刷新同一次求解的状态。外层混合精度精修另解 $A\Delta x=b-Ax$，再用较高精度累加解，条件见 [2.4](../02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md)。前者的计时不能当作后者的性能。
 
-- **独立验证 Ritz 谱消元收益（对比 4 vs 6）**：在第 3、4 步将迭代数直降 **-41%**（`170→100`）与 **-34%**（`192→126`），并在最终步使残差进一步压紧 **22.4×**（$10^5$）与 **7.9×**（$10^6$）。
+**为什么只刷新 $r$ 不够？** 若将 $r$ 改为 $r+\Delta r$，要同时保持 $u=Br$ 和 $w=Au$，就要让 $u$ 增加 $B\Delta r$， $w$ 增加 $AB\Delta r$。旧方向是否仍与当前残差相容也须判断。从重算残差重新初始化能直接恢复这些关系，代价是放弃已有搜索方向。多个世界独立运行时，标量归约与停止也要分开，见 [6.4](../06-research-reports/04-batched-solves-and-stopping.md)。
 
-### 3.2 135,000 DOF 原生 GPU CUDA Graph 实测（消费级 Blackwell GPU：48 SMs / 48 MB L2 / 672 GB/s）
+## 自测
 
-| 迭代数 | GPU 内核方案 | 耗时 (ms) | 相对 FP64 零同步 | 相对 Stiff-GIPC 主机同步 | FP64 真实残差 |
-| :---: | :--- | :---: | :---: | :---: | :---: |
-| `K=100` | *(参考)* Stiff-GIPC 2×Host-Sync FP64 | `33.81` | 0.55× | 1.00× | `5.317e-03` |
-| `K=100` | 1. Standard Zero-Sync Graph PCG (FP64, 9 launches) | `18.70` | 1.00× | 1.81× | `5.317e-03` |
-| `K=100` | 2. Pipelined Single-Red PCG (FP64, 4 launches) | `21.58` | **0.87×（变慢）** | 1.57× | `5.317e-03` |
-| `K=100` | 3. Standard Zero-Sync Graph PCG (FP32, 9 launches) | `14.42` | 1.30× | 2.34× | `5.317e-03` |
-| **`K=100`** | **4. Ours Pipelined Single-Red PCG (FP32, 4 launches)** | **`11.80`** | **1.58×（较 FP32 1.22×）** | **2.86×** | `1.391e-02` |
-| `K=300` | 3. Standard Zero-Sync Graph PCG (FP32) | `43.93` | 1.29× | — | `1.622e-03` |
-| `K=300` | 4. Naive Pipelined PCG (FP32, 无残差替换) | `34.14` | 1.66× | — | **`7.522e+02`（漂移爆炸!）** |
-| **`K=300`** | **5. Ours Pipelined + Periodic RR(25) (FP32)** | **`34.89`** | **1.62×（较 FP32 1.26×）** | — | **`4.241e-03`（零漂移）** |
+1. 原来有 100 对接触，其中 30 对被另外 30 对替代。数量变化率和集合差异率各是多少？
+2. 若构建旧基校正耗时 6 个普通迭代单位，每轮持续投影额外花 0.2 个单位，原来需 60 轮，降到 48 轮是否值得？
+3. 已经消除每步主机回读，能否让 $\alpha_k$ 在归约完成前用于更新？
 
-### 3.3 两个极其宝贵的硬件-数值洞察（诚实边界）
-1. **FP32 L2 甜蜜点 vs FP64 DRAM 带宽墙**：流水线 PCG 需多维护 5 个辅助向量（共 10 向量）。在 FP32 下 10 向量仅占 **5.4 MB**，完全装进 **48 MB L2 Cache**，故提速 **1.22×–1.29×**；但在 FP64 下 10 向量读写流量翻倍并叠加 ~64 MB 矩阵击穿 L2 落入 DRAM 带宽受限区，反而变慢 13%。
-2. **长迭代漂移与 MP-IR 的天作之合**：由于流水线 PCG 把 $\mathbf{u}, \mathbf{w}$ 也改成增量递推，FP32 下 $K=300$ 时舍入误差累积导致爆炸至 `7.52e+2`。而当我们将 **L2 驻留 FP32 流水线 PCG** 作为 **外层 FP64 MP-IR** 的内层求解器（每 25–50 步做一次 FP64 精确残差刷新），既**彻底杜绝漂移**，又拿满 **2.86×** 的硬件加速与 FP64 级精确收敛！
+<details>
+<summary>核对答案</summary>
 
----
+1. 数量变化为 0，交集有 70 对、并集有 130 对，集合差异为 $`1-70/130\approx46.2\%`$。
+2. $6+48\times1.2=63.6\gt 60$。在误差和其他开销相同的条件下更慢。
+3. 不能。 $\gamma_k,\delta_k$ 是更新的前置依赖。可以先计算不依赖这两个标量的工作。
 
-## 4. 阶段三实机编译延伸（全 6/6 SIGGRAPH 2025 `Stiff-GIPC` 场景 + 7 种异形几何）
-在完成上述原型验证后，我们将**零同步原子乒乓归约 + 设备端早停冻结（`Zero-Sync Atomic Ping-Pong / Device-Freeze`）**直接写入编译后的 C++/CUDA `Stiff-GIPC` 源码，在全部 **6/6 官方场景**实现 100% 胜率（PCG 几何均值 **`1.32×`**、最高 **`1.73×`**，整帧几何均值 **`1.18×`**、最高 **`1.46×`**）；并将全 GPU 原生 **`Exact-SPD FP64 Cheb(2)/1-Sweep V-Cycle`** 扩展验证至 7 种异形几何与 $10^7$ 对比度（几何均值 **`7.92×` vs 同步 MAS / `1.49×` vs 零同步 MAS**）。完整原理与跨 13 数据集实测见 [阶段三 33 数据集实机 SOTA 报告](../06-research-reports/04-phase3-live-engine-33-dataset-sota.md)。
+</details>
 
-> **进入第四模块（方向 B）**：[4.1 Kamino 闭环多刚体动力学与 GPU 并行架构](../04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md)
+[研究问题一、二](../06-research-reports/06-research-questions.md) · [下一篇 · 4.1 闭环刚体](../04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md) · [总目录](../README.md)

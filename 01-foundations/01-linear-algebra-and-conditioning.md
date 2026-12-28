@@ -1,224 +1,339 @@
-# 1.1 线性代数与数值病态分析：SPD、特征值、条件数、Cholesky 与 Schur 补
+# 1.1 线性代数与条件数：何时能用 Cholesky 和共轭梯度
 
-> **阅读目标**：理解物理仿真中几乎所有核心线性系统 $\mathbf{A}\mathbf{x} = \mathbf{b}$ 的数学本质——为什么物理矩阵几乎都是对称正定（SPD）的？什么是条件数 $\kappa(\mathbf{A})$，为什么“刚度差 100 万倍”会让求解器停滞甚至炸掉？如何高效求解 Cholesky 分解？以及如何用 **Schur 补（Schur Complement）** 将几百维耦合系统精确压缩成几十维？
-> **零基础提示**：如果对矩阵转置、内积或范数记号不熟，建议先花 5 分钟浏览 [0.0 零基础总导读与符号速查手册](../00-start-here-guide-and-glossary.md)。
+[目录](../README.md) · [先修：两质点的方程](../00-primer/02-two-particles-one-step.md)
 
----
+给定 $Ax=b$，先要回答三个问题。有没有解？解是否唯一？输入出现小误差时，解会偏离多少？最后才是用哪一种求解器。以下矩阵和向量均取实数。行列从 1 编号，和 [0.3 的数组下标](../00-primer/03-from-equations-to-gpu.md)相差一位。
 
-## 1. 对称正定矩阵（SPD）与物理能量的几何意义
+## 1. 从可解性到正定性
 
-> **💡 一句话直觉**：可以把任意实数 $a > 0$ 的一元二次函数 $y = \frac{1}{2}a x^2$ 想象成一个**开口严格向上的光滑圆碗**——无论你在碗边哪里放一颗玻璃球，它一定会滚到唯一最低的碗底！**对称正定矩阵（SPD）就是正数 $a > 0$ 在 $n$ 维空间里的完美推广**。
+### 1.1 方程的列、零空间和正定性
 
-### 1.1 定义
-设 $\mathbf{A} \in \mathbb{R}^{n \times n}$ 是一个实方阵。如果同时满足：
-1. **对称性（Symmetric）**：$\mathbf{A}^\top = \mathbf{A}$；
-2. **正定性（Positive Definite）**：对任意非零向量 $\mathbf{x} \in \mathbb{R}^n \setminus \{\mathbf{0}\}$，都有严格大于零的二次型：
+把 $A$ 的列记为 $a_1,\ldots,a_n$。按矩阵乘法规则， $Ax=x_1a_1+\cdots+x_na_n$。因此 $Ax=b$ 有解的条件是 $b$ 能写成这些列的线性组合。所有线性组合构成的集合叫**列空间**，记作 $`\operatorname{span}\{a_1,\ldots,a_n\}`$。
 
-$$\mathbf{x}^\top \mathbf{A} \mathbf{x} > 0$$
+若 $Ap=0$ 只有 $p=0$ 一个解，就称这些列**线性无关**。矩阵的**秩**是最多能选出多少个线性无关的列。使 $Ap=0$ 的全部向量构成**零空间** $\ker A$。这三个概念能直接判断解的情况。
 
-则称 $\mathbf{A}$ 为**对称正定矩阵（Symmetric Positive Definite, SPD）**，记作 $\mathbf{A} \succ \mathbf{0}$。若仅满足 $\mathbf{x}^\top \mathbf{A} \mathbf{x} \ge 0$，则称**对称半正定（Symmetric Positive Semi-Definite, PSD）**，记作 $\mathbf{A} \succeq \mathbf{0}$。
+- 如果 $Ax=b$ 且存在非零 $p\in\ker A$，那么对任意实数 $t$， $A(x+tp)=b$，解不唯一。
+- 反过来，若 $Ax=Ay$，必有 $A(x-y)=0$。所以零空间只含零向量时，已有的解必定唯一。对 $n\times n$ 方阵，此时有 $n$ 个线性无关的列，可以表示任意 $b\in\mathbb R^n$，矩阵可逆。
 
-### 1.2 为什么物理仿真里的矩阵几乎都是 SPD？
-在力学中，许多核心矩阵天然来自**能量泛函的二阶导数（Hessian）**：
-- **动能与质量矩阵 $\mathbf{M}$**：质点系动能 $T(\mathbf{v}) = \frac{1}{2}\mathbf{v}^\top \mathbf{M} \mathbf{v}$。只要所有刚体/质点质量与主转动惯量严格大于 0，任何非零速度的动能必然严格为正，因此 $\mathbf{M} \succ \mathbf{0}$。
-- **弹性势能的局部二次近似**：弹性体在平衡态附近的势能增量 $\Delta \Psi(\Delta \mathbf{x}) \approx \frac{1}{2}\Delta \mathbf{x}^\top \mathbf{K} \Delta \mathbf{x}$，刚度矩阵 $\mathbf{K} \succeq \mathbf{0}$（刚体平移/旋转不产生形变，对应 6 个零特征值，故静态 $\mathbf{K}$ 是 PSD）。但在动力学时间积分中，总系统矩阵为 $\mathbf{A} = \mathbf{M} + \Delta t^2 \mathbf{K}$：因为 $\mathbf{M} \succ \mathbf{0}$ 且 $\Delta t^2 \mathbf{K} \succeq \mathbf{0}$，二者相加必然满足 $\mathbf{x}^\top \mathbf{A} \mathbf{x} = \mathbf{x}^\top \mathbf{M} \mathbf{x} + \Delta t^2 \mathbf{x}^\top \mathbf{K} \mathbf{x} > 0$，因此 **隐式动力学系统矩阵天然严格正定（SPD）**！
+**拿两点的刚度矩阵试一次。** $K$ 的两列 $(4,-4)^T$ 和 $(-4,4)^T$ 互为相反数，秩为 1。 $Kx=(1,0)^T$ 无解，因为左侧两项之和总是零。 $Kx=(1,-1)^T$ 有无穷多解，例如 $x=(1/4+t,t)^T$。自由弹簧能抵抗相对位移，无法阻止整体平移。
+
+对实方阵，若同时有
+
+$$
+A^T=A,\qquad p^TAp>0\quad \text{对所有 }p\ne0,
+$$
+
+就称 $A$ **对称正定**（SPD），记作 $A\succ0$。若对称且仅要求 $p^TAp\ge0$，则称**对称半正定**（PSD），记作 $A\succeq0$。正定立即排除了非零的零空间向量，因为 $Ap=0$ 会导致 $p^TAp=0$。可逆却未必正定，例如 $-I$。
+
+### 1.2 哪些力学矩阵满足条件
+
+- 对具有正质量和非退化惯量的独立速度坐标，动能 $T=\tfrac12v^TMv$ 对所有非零速度为正，故 $M\succ0$。
+- 线性弹簧链的刚度为 $K=D^T\operatorname{diag}(k_e)D$，各 $k_e\gt 0$。于是 $p^TKp=\sum_e k_e(Dp)_e^2\ge0$。自由链整体平移时所有差分为零，故 $K$ 只半正定。
+- 若 $M\succ0$ 且 $K\succeq0$，就有 $p^T(M+h^2K)p=p^TMp+h^2p^TKp\gt 0$（ $p\ne0$）。这给出[后向欧拉](03-computational-mechanics-basics.md)中可用标准 PCG 的一个充分条件。
+
+**两个反例。** 非凸势能 $\Psi(x)=(x^2-1)^2/4$ 在 $x=0$ 处有 $\Psi''=-1$，当 $m=1,h=2$ 时 $m+h^2\Psi''=-3$。含乘子的矩阵 $A$ 的两行若为 $(1,1)$ 和 $(1,0)$，则它在 $(1,0)^T$ 和 $(1,-1)^T$ 上的二次型分别是 $1$ 和 $-1$。前者说明要检查切线刚度，后者说明对称的约束系统可能不定。
 
 ### 1.3 SPD 矩阵的 $\mathbf{A}$-内积与能量范数
-因为 $\mathbf{A} \succ \mathbf{0}$，我们可以定义一种全新的内积与向量长度（范数）：
 
-$$\langle \mathbf{u}, \mathbf{v} \rangle_{\mathbf{A}} := \mathbf{u}^\top \mathbf{A} \mathbf{v}, \qquad \|\mathbf{u}\|_{\mathbf{A}} := \sqrt{\mathbf{u}^\top \mathbf{A} \mathbf{u}}$$
+普通内积为 $u^Tv$，它等于零时称两个向量正交。若 $A\succ0$，还可用 $A$ 衡量方向和长度，定义
 
-**为什么这极其重要？** 考虑求解 $\mathbf{A}\mathbf{x} = \mathbf{b}$，设精确解为 $\mathbf{x}^* = \mathbf{A}^{-1}\mathbf{b}$。构造二次能量函数：
+$$
+\langle \mathbf{u}, \mathbf{v} \rangle_{\mathbf{A}} := \mathbf{u}^\top \mathbf{A} \mathbf{v}, \qquad \Vert\mathbf{u}\Vert_{\mathbf{A}} := \sqrt{\mathbf{u}^\top \mathbf{A} \mathbf{u}}
+$$
 
-$$\phi(\mathbf{x}) = \frac{1}{2}\mathbf{x}^\top \mathbf{A} \mathbf{x} - \mathbf{b}^\top \mathbf{x}$$
+设 $Ax^\ast =b$。考虑二次目标函数
 
-将 $\mathbf{b} = \mathbf{A}\mathbf{x}^*$ 代入并配完全平方（逐步展开）：
+$$
+\phi(\mathbf{x}) = \frac{1}{2}\mathbf{x}^\top \mathbf{A} \mathbf{x} - \mathbf{b}^\top \mathbf{x}
+$$
 
-$$\begin{aligned}
-\phi(\mathbf{x}) &= \frac{1}{2}\mathbf{x}^\top \mathbf{A} \mathbf{x} - (\mathbf{x}^*)^\top \mathbf{A} \mathbf{x} \\
-&= \frac{1}{2}(\mathbf{x} - \mathbf{x}^*)^\top \mathbf{A} (\mathbf{x} - \mathbf{x}^*) - \frac{1}{2}(\mathbf{x}^*)^\top \mathbf{A} \mathbf{x}^* \\
-&= \frac{1}{2}\|\mathbf{x} - \mathbf{x}^*\|_{\mathbf{A}}^2 - \text{const}
-\end{aligned}$$
+将 $b=Ax^\ast$ 代入，利用 $A^T=A$ 把关于 $x$ 的项配成完全平方，
 
-**核心结论**：当 $\mathbf{A}$ 是 SPD 矩阵时，**求解线性方程 $\mathbf{A}\mathbf{x} = \mathbf{b}$ 严格等价于求严格凸二次碗形函数 $\phi(\mathbf{x})$ 的唯一全局极小值点**，等价于在 $\mathbf{A}$-能量范数下将误差 $\|\mathbf{e}\|_{\mathbf{A}} = \|\mathbf{x} - \mathbf{x}^*\|_{\mathbf{A}}$ 压缩至 0！这就是共轭梯度法（PCG）的全部几何基石。
+```math
+\begin{aligned}
+\phi(\mathbf{x}) &= \frac{1}{2}\mathbf{x}^\top \mathbf{A} \mathbf{x} - (\mathbf{x}^\ast )^\top \mathbf{A} \mathbf{x} \\[2pt]
+&= \frac{1}{2}(\mathbf{x} - \mathbf{x}^\ast )^\top \mathbf{A} (\mathbf{x} - \mathbf{x}^\ast ) - \frac{1}{2}(\mathbf{x}^\ast )^\top \mathbf{A} \mathbf{x}^\ast  \\[2pt]
+&= \frac{1}{2}\Vert\mathbf{x} - \mathbf{x}^\ast \Vert_{\mathbf{A}}^2 +\phi(\mathbf{x}^\ast )
+\end{aligned}
+```
 
----
+因此 $\phi(x)-\phi(x^\ast )=\tfrac12\Vert x-x^\ast \Vert_A^2$。正定性保证唯一极小点。共轭梯度法利用这个恒等式在逐步扩大的搜索空间中求近似解。
 
 ## 2. 谱分解、特征值与条件数 $\kappa(\mathbf{A})$
 
 ### 2.1 对称矩阵的谱定理（Spectral Theorem）
-任意实对称矩阵 $\mathbf{A} \in \mathbb{R}^{n\times n}$ 必存在一组标准正交特征向量 $\mathbf{q}_1, \dots, \mathbf{q}_n$（即 $\mathbf{Q} = [\mathbf{q}_1,\dots,\mathbf{q}_n]$ 满足 $\mathbf{Q}^\top \mathbf{Q} = \mathbf{I}$）与全为实数的特征值 $\lambda_1, \dots, \lambda_n$，使得：
 
-$$\mathbf{A} = \mathbf{Q} \boldsymbol{\Lambda} \mathbf{Q}^\top = \sum_{i=1}^n \lambda_i \mathbf{q}_i \mathbf{q}_i^\top, \qquad \boldsymbol{\Lambda} = \operatorname{diag}(\lambda_1, \dots, \lambda_n)$$
+若 $q\ne0$ 且 $Aq=\lambda q$，就称 $q$ 是特征向量、 $\lambda$ 是特征值。[两点弹簧](../00-primer/02-two-particles-one-step.md)的共同平移和相向运动分别给出一组特征方向。
 
-若 $\mathbf{A}$ 是 SPD，则所有特征值严格为正，不妨按升序排列：
+实对称矩阵有一组由 $n$ 个特征向量构成的标准正交基。标准正交指 $q_i^Tq_j$ 在 $i=j$ 时等于 1，其余为零。把它们按列拼成 $Q$，则 $Q^TQ=QQ^T=I$。把各列方程 $Aq_i=\lambda_i q_i$ 合写为 $AQ=Q\Lambda$，两边右乘 $Q^T$，得到
 
-$$0 < \lambda_{\min} = \lambda_1 \le \lambda_2 \le \dots \le \lambda_n = \lambda_{\max}$$
+$$
+A=Q\Lambda Q^T=\sum_{i=1}^n\lambda_i q_iq_i^T,\qquad
+\Lambda=\operatorname{diag}(\lambda_1,\ldots,\lambda_n).
+$$
 
-**几何图像**：在特征基坐标系 $\tilde{\mathbf{x}} = \mathbf{Q}^\top \mathbf{x}$ 下，能量等值面 $\mathbf{x}^\top \mathbf{A} \mathbf{x} = 1$ 变成了一个标准的 $n$ 维椭球：
+**推导补充 · 为什么对称性保证能找到这组基？**
 
-$$\sum_{i=1}^n \lambda_i \tilde{x}_i^2 = 1$$
+在单位球面 $\Vert q\Vert_2=1$ 上，连续函数 $q^TAq$ 能取到最大值。令 $q$ 是一个最大点。对任意 $p$ 满足 $p^Tq=0$，沿球面曲线 $u(t)=(q+tp)/\sqrt{1+t^2\Vert p\Vert_2^2}$ 移动，有 $u(0)=q$、 $u'(0)=p$。在最大点导数为零，故
 
-沿第 $i$ 根主轴 $\mathbf{q}_i$ 的半轴长度为 $1/\sqrt{\lambda_i}$：
-- **大特征值 $\lambda_{\max}$** 对应曲率极陡、半轴极短的方向（物理上是**极硬的局部高频拉伸/接触碰撞模态**）；
-- **小特征值 $\lambda_{\min}$** 对应曲率平缓、半轴极长的方向（物理上是**全局低频弯曲/软体变形模态**）。
+$$
+0=\left.\frac{d}{dt}\left(u(t)^TAu(t)\right)\right|_{t=0}
+=p^TAq+q^TAp=2p^TAq .
+$$
 
-### 2.2 条件数 $\kappa(\mathbf{A})$ 的定义与误差放大定理
-对于 SPD 矩阵，其欧氏 2-范数条件数（Condition Number）定义为最大与最小特征值之比：
+$Aq$ 与每一个垂直于 $q$ 的方向正交，所以 $Aq$ 只能沿 $q$，即 $Aq=\lambda q$，其中 $\lambda=q^TAq$ 为实数。对所有 $p\perp q$， $q^TAp=(Aq)^Tp=0$，故 $Ap$ 仍位于这个 $n-1$ 维正交子空间。在该子空间重复选取，直到仅剩一维，即得到整组标准正交特征向量。
 
-$$\kappa_2(\mathbf{A}) := \|\mathbf{A}\|_2 \|\mathbf{A}^{-1}\|_2 = \frac{\lambda_{\max}(\mathbf{A})}{\lambda_{\min}(\mathbf{A})} \ge 1$$
+**回到正定矩阵。** 对 $A\succ0$ 有 $\lambda_i=q_i^TAq_i\gt 0$。下文按 $0\lt \lambda_1\le\dots\le\lambda_n$ 排列。令 $\tilde x=Q^Tx$，由于正交变换保持长度， $\Vert x\Vert_2^2=\sum_i\tilde x_i^2$，而能量等值面为
 
-> **几何直觉**：$\sqrt{\kappa_2(\mathbf{A})}$ 就是能量椭球“最长轴与最短轴的扁平比”。
-> - 若 $\kappa = 1$，等值面是完美正球体，任意方向负梯度都直指球心，1 步即可收敛；
-> - 若 $\kappa = 10^6$（例如 Stiff-GIPC 中的软硬体耦合，或 Kamino 闭环机器人的真实 Delassus 矩阵 $\kappa = 9.74 \times 10^6$），等值面是一个**长宽比高达 1000:1 的极度狭长峡谷**！
+$$
+x^TAx=\tilde x^T\Lambda\tilde x=\sum_{i=1}^n\lambda_i\tilde x_i^2=1.
+$$
 
-#### 定理：条件数如何决定浮点舍入误差上界？
-假设我们求解 $\mathbf{A}\mathbf{x} = \mathbf{b}$，但由于计算机浮点表示（如 FP32 机器精度 $u_{32} \approx 1.19 \times 10^{-7}$，FP64 机器精度 $u_{64} \approx 2.22 \times 10^{-16}$），右端项存在微小相对扰动 $\Delta \mathbf{b}$。求得的解 $\mathbf{x} + \Delta \mathbf{x}$ 满足 $\mathbf{A}(\mathbf{x} + \Delta \mathbf{x}) = \mathbf{b} + \Delta \mathbf{b}$，即 $\Delta \mathbf{x} = \mathbf{A}^{-1}\Delta \mathbf{b}$。
+这是一个椭球，沿 $q_i$ 的半轴长度为 $1/\sqrt{\lambda_i}$。特征值越大，该方向的能量曲率越大。要得到物理振动频率，把试探运动 $x(t)=q\cos(\omega t)$ 代入 $M\ddot x=-Kx$。消去公共的余弦因子，得到 $Kq=\omega^2 Mq$。当 $M=I$ 时， $K$ 的特征值直接对应角频率的平方。
 
-**逐步推导相对误差界**：
-1. 对 $\Delta \mathbf{x} = \mathbf{A}^{-1}\Delta \mathbf{b}$ 取 2-范数并利用相容性：
-   $$\|\Delta \mathbf{x}\|_2 = \|\mathbf{A}^{-1}\Delta \mathbf{b}\|_2 \le \|\mathbf{A}^{-1}\|_2 \|\Delta \mathbf{b}\|_2$$
-2. 同时对原方程 $\mathbf{b} = \mathbf{A}\mathbf{x}$ 取 2-范数：
-   $$\|\mathbf{b}\|_2 = \|\mathbf{A}\mathbf{x}\|_2 \le \|\mathbf{A}\|_2 \|\mathbf{x}\|_2 \implies \frac{1}{\|\mathbf{x}\|_2} \le \frac{\|\mathbf{A}\|_2}{\|\mathbf{b}\|_2}$$
-3. 将两式相乘，立刻得到数值线性代数最核心的不等式之一：
+### 2.2 从最大放大倍数得到条件数
 
-$$\frac{\|\Delta \mathbf{x}\|_2}{\|\mathbf{x}\|_2} \le \|\mathbf{A}\|_2 \|\mathbf{A}^{-1}\|_2 \frac{\|\Delta \mathbf{b}\|_2}{\|\mathbf{b}\|_2} = \kappa_2(\mathbf{A}) \frac{\|\Delta \mathbf{b}\|_2}{\|\mathbf{b}\|_2}$$
+对可逆矩阵，二范数条件数定义为正向与逆向最大放大倍数的乘积。对称正定时，它化为最大、最小特征值之比，
 
-**物理仿真中的致命后果（数值墙计算）**：
-- 在 FP32（有效数字约 7.2 位，$u_{32} \approx 1.2\times 10^{-7}$）下，如果一个闭环机器人 Delassus 矩阵的 $\kappa \approx 10^7$（如真实 DR Legs）或 $10^{10}$（1000:1 极端质量比）：
-  - 当 $\kappa = 10^7$ 时，FP32 舍入误差最多可被放大至 $10^7 \times 10^{-7} = O(1)$，有效精度仅剩 1–3 位（表现为闭环漂移或残差卡死在 $10^{-3}$）；
-  - 当 $\kappa = 10^{10}$ 时，纯 FP32 彻底撞上数值墙（哪怕迭代一万次也无法越过 $3\times 10^{-3}$）！
-- 这正是我们在 **方向 B** 引入**保库仑锥 Ruiz 矩阵平衡**（降低 $\kappa$）与**按需 FP64 迭代精修**（利用 $u_{64} \approx 2.2\times 10^{-16}$）的根本原因。
+$$
+\kappa_2(\mathbf{A}) := \Vert\mathbf{A}\Vert_2 \Vert\mathbf{A}^{-1}\Vert_2 = \frac{\lambda_{\max}(\mathbf{A})}{\lambda_{\min}(\mathbf{A})} \ge 1
+$$
 
-#### 🧮 手算小例子 1：亲眼见证 $\kappa = 100$ 如何把 1% 输入误差放大 100 倍！
-设 $2\times 2$ 对角矩阵 $\mathbf{A} = \begin{bmatrix} 100 & 0 \\ 0 & 1 \end{bmatrix}$（显然 $\lambda_{\max}=100, \lambda_{\min}=1 \implies \kappa_2(\mathbf{A}) = 100$），右端项 $\mathbf{b} = \begin{bmatrix} 100 \\ 0 \end{bmatrix}$，精确解是 $\mathbf{x}^* = \begin{bmatrix} 1 \\ 0 \end{bmatrix}$（$\|\mathbf{x}^*\|_2 = 1$）。
-现在给右端项混入一个极小的舍入扰动 $\Delta \mathbf{b} = \begin{bmatrix} 0 \\ 1 \end{bmatrix}$（相对误差仅 $\frac{\|\Delta \mathbf{b}\|_2}{\|\mathbf{b}\|_2} = \frac{1}{100} = \mathbf{1\%}$！）：
-- 求解 $\mathbf{A}\Delta \mathbf{x} = \Delta \mathbf{b}$ 得 $\Delta \mathbf{x} = \begin{bmatrix} 0 \\ 1 \end{bmatrix}$；
-- 解的相对误差变成 $\frac{\|\Delta \mathbf{x}\|_2}{\|\mathbf{x}^*\|_2} = \frac{1}{1} = \mathbf{100\%}$！
-**仅仅 1% 的微小噪音，经过 $\kappa=100$ 的矩阵一解，直接把答案彻底毁掉（放大了整整 100 倍！）** —— 而现实软硬体耦合的 $\kappa$ 是 $10^6$ 甚至 $10^{12}$！
+这里矩阵二范数 $\Vert A\Vert_2=\max_{\Vert p\Vert_2=1}\Vert Ap\Vert_2$。令 $p=Qz$，则 $\Vert Ap\Vert_2^2=\sum_i\lambda_i^2z_i^2$，且 $\sum_i z_i^2=1$。最大值在最大特征值方向取得， $A^{-1}$ 的特征值为 $1/\lambda_i$。这就解释了上式。能量椭球最长与最短半轴的比值为 $\sqrt{\kappa_2}$。
 
----
+### 2.3 从输入扰动推导相对误差界
 
-## 3. Cholesky 分解（$\mathbf{A} = \mathbf{L}\mathbf{L}^\top$）的逐步推导
+设 $b\ne0$， $A$ 固定可逆，右端从 $b$ 变为 $b+\Delta b$，解从 $x$ 变为 $x+\Delta x$。两个方程相减得 $\Delta x=A^{-1}\Delta b$。
 
-对于中小型稠密 SPD 矩阵（如方向 B 中 $228\times 228$ 双边约束块、$24\times 24$ 接触 Schur 块，或方向 C 中 Unitree G1 的 $35\times 35$ 广义惯量 Hessian），直接求解最稳健高效的方法是 **Cholesky 分解**。
+对 $\Delta \mathbf{x} = \mathbf{A}^{-1}\Delta \mathbf{b}$ 取 2-范数并利用相容性，
+
+$$
+\Vert\Delta \mathbf{x}\Vert_2 = \Vert\mathbf{A}^{-1}\Delta \mathbf{b}\Vert_2 \le \Vert\mathbf{A}^{-1}\Vert_2 \Vert\Delta \mathbf{b}\Vert_2
+$$
+
+同时对原方程 $\mathbf{b} = \mathbf{A}\mathbf{x}$ 取 2-范数，
+
+$$
+\Vert\mathbf{b}\Vert_2 = \Vert\mathbf{A}\mathbf{x}\Vert_2 \le \Vert\mathbf{A}\Vert_2 \Vert\mathbf{x}\Vert_2 \implies \frac{1}{\Vert\mathbf{x}\Vert_2} \le \frac{\Vert\mathbf{A}\Vert_2}{\Vert\mathbf{b}\Vert_2}
+$$
+
+将以上不等式合并得到
+
+$$
+\frac{\Vert\Delta \mathbf{x}\Vert_2}{\Vert\mathbf{x}\Vert_2} \le \Vert\mathbf{A}\Vert_2 \Vert\mathbf{A}^{-1}\Vert_2 \frac{\Vert\Delta \mathbf{b}\Vert_2}{\Vert\mathbf{b}\Vert_2} = \kappa_2(\mathbf{A}) \frac{\Vert\Delta \mathbf{b}\Vert_2}{\Vert\mathbf{b}\Vert_2}
+$$
+
+对近似解 $\tilde x$，令 $r=b-A\tilde x$，相当于 $\Delta b=-r$。右边就变为 $\kappa_2(A)\Vert r\Vert_2/\Vert b\Vert_2$。这是**最坏方向的上界**，既不预测每个问题会丢多少位，也不包含矩阵系数本身的舍入扰动。若 $b=0$，应改用绝对残差等尺度。
+
+### 2.4 同样大小的扰动，不同的误差
+
+取 $A=\operatorname{diag}(100,1)$， $b=(100,0)^T$， $x=(1,0)^T$。两个扰动的相对大小都是 $`1\%`$。
+
+| $\Delta b$ | $\Delta x=A^{-1}\Delta b$ | 相对解误差 |
+|---|---|---|
+| $(0,1)^T$ | $(0,1)^T$ | $`100\%`$ |
+| $(1,0)^T$ | $(0.01,0)^T$ | $`1\%`$ |
+
+第一行达到 $\kappa_2(A)=100$ 的放大上界，第二行没有放大。选择精度时还需检查原始方程的残差、缩放与物理指标，见 [1.8](08-floating-point-and-numerical-stability.md)。
+
+## 3. Cholesky 分解（ $\mathbf{A} = \mathbf{L}\mathbf{L}^\top$）的逐步推导
+
+若同一正定矩阵要解多个右端，可先分解，再重复三角求解。稀疏矩阵还要考虑[消元填充](06-sparse-matrices-and-gpu-data-structures.md)。
 
 ### 3.1 存在性与唯一性
-**定理**：任意 SPD 矩阵 $\mathbf{A} \succ \mathbf{0}$ 存在**唯一**的下三角矩阵 $\mathbf{L}$（对角元严格为正 $L_{ii} > 0$），满足：
 
-$$\mathbf{A} = \mathbf{L}\mathbf{L}^\top$$
+任意 SPD 矩阵 $\mathbf{A} \succ \mathbf{0}$ 存在**唯一**的下三角矩阵 $\mathbf{L}$（对角元严格为正 $L_{ii} \gt 0$），满足，
+
+$$
+\mathbf{A} = \mathbf{L}\mathbf{L}^\top
+$$
 
 ### 3.2 逐元素递推公式推导
-写出矩阵乘法 $(\mathbf{L}\mathbf{L}^\top)_{ij} = \sum_{k=1}^{n} L_{ik} L_{jk}$。因为 $\mathbf{L}$ 是下三角矩阵（$k > i$ 时 $L_{ik}=0$，$k > j$ 时 $L_{jk}=0$），求和上限自动截断为 $\min(i, j)$：
 
-$$A_{ij} = \sum_{k=1}^{\min(i,j)} L_{ik} L_{jk}$$
+写出矩阵乘法 $`(\mathbf{L}\mathbf{L}^\top)_{ij} = \sum_{k=1}^{n} L_{ik} L_{jk}`$。因为 $\mathbf{L}$ 是下三角矩阵（ $k \gt i$ 时 $L_{ik}=0$， $k \gt j$ 时 $L_{jk}=0$），求和上限自动截断为 $\min(i, j)$，
 
-我们按列 $j = 1, 2, \dots, n$ 从左到右依次求解 $\mathbf{L}$ 的第 $j$ 列（称为 **Left-Looking Cholesky**，极易在 GPU 上跨行并行）：
+$$
+A_{ij} = \sum_{k=1}^{\min(i,j)} L_{ik} L_{jk}
+$$
 
-1. **求对角元 $L_{jj}$（令 $i = j$）**：
-   $$A_{jj} = \sum_{k=1}^{j} L_{jk}^2 = \left(\sum_{k=1}^{j-1} L_{jk}^2\right) + L_{jj}^2 \implies L_{jj} = \sqrt{A_{jj} - \sum_{k=1}^{j-1} L_{jk}^2}$$
-   *(因为 $\mathbf{A} \succ \mathbf{0}$，根号内必然严格为正；若矩阵接近半正定奇异，工程中常加微小近端正则项 $\eta > 0$，即分解 $\mathbf{A} + \eta \mathbf{I}$ 保证根号内安全为正。)*
+按列 $j=1,\dots,n$ 计算，前 $j-1$ 列都已知。
 
-2. **求对角元下方的列元素 $L_{ij}$（对所有 $i > j$）**：
-   $$A_{ij} = \left(\sum_{k=1}^{j-1} L_{ik} L_{jk}\right) + L_{ij} L_{jj} \implies L_{ij} = \frac{1}{L_{jj}} \left( A_{ij} - \sum_{k=1}^{j-1} L_{ik} L_{jk} \right)$$
+令 $i=j$，分离末项，取正平方根求 $L_{jj}$。
 
-> **GPU 并行观察**：一旦第 $j$ 列对角元 $L_{jj}$ 由 0 号线程算出，下方所有行 $i = j+1, \dots, n$ 的 $L_{ij}$ 彼此**完全独立**！这正是我们在方向 B 的 `Warp-Parallel SRA-MP-NCP` 中用 32 个 Warp 线程同时并行计算每一列 $L_{ij}$、以及在方向 C 中用 32 线程协同求解 35×35 牛顿 Hessian 的底层依据！
+$$
+A_{jj} = \sum_{k=1}^{j} L_{jk}^2 = \left(\sum_{k=1}^{j-1} L_{jk}^2\right) + L_{jj}^2 \implies L_{jj} = \sqrt{A_{jj} - \sum_{k=1}^{j-1} L_{jk}^2}
+$$
+
+令 $i\gt j$，用刚得到的 $L_{jj}$ 求下面各行的 $L_{ij}$。
+
+$$
+A_{ij} = \left(\sum_{k=1}^{j-1} L_{ik} L_{jk}\right) + L_{ij} L_{jj} \implies L_{ij} = \frac{1}{L_{jj}} \left( A_{ij} - \sum_{k=1}^{j-1} L_{ik} L_{jk} \right)
+$$
+
+**为什么开方数为正？** 把 $A$ 的首行首列单独分块，同时写出第一列分解后的剩余块，
+
+```math
+A=\begin{bmatrix}a&u^T\\u&B\end{bmatrix},
+\qquad
+A-\frac1a\begin{bmatrix}a\\u\end{bmatrix}
+\begin{bmatrix}a&u^T\end{bmatrix}
+=\begin{bmatrix}0&0\\0&B-uu^T/a\end{bmatrix}.
+```
+
+取第一个单位向量可知 $a\gt 0$。第一列为 $(\sqrt a,u^T/\sqrt a)^T$，剩余块变成 $B-uu^T/a$。对任意非零 $y$，取向量 $(-u^Ty/a,y^T)^T$ 代入 $A$ 的正定二次型，就得到 $y^T(B-uu^T/a)y\gt 0$。重复这个过程，每一步都有唯一的正平方根。第 4 节会把这个结论推广到一般块。
+
+**并行边界。** 同一列的对角元算出并对参与线程可见后，下面各行可独立计算。第 $j+1$ 列依赖前列，不能把所有列无序地同时推进。若有许多独立小矩阵，可在矩阵之间并行。
 
 ### 3.3 计算复杂度与前代/回代
-- **分解复杂度**：求和 $\sum_{j=1}^n \sum_{i=j+1}^n 2j \approx \frac{1}{3}n^3$ 次乘加（仅需普通 LU 分解的一半运算量与一半显存）。
-- **三角求解复杂度**：得到 $\mathbf{L}$ 后，求解 $\mathbf{A}\mathbf{x} = \mathbf{L}\mathbf{L}^\top \mathbf{x} = \mathbf{b}$ 只需两步 $O(n^2)$ 运算：
-  1. **前向代换（Forward Substitution）** 解 $\mathbf{L}\mathbf{y} = \mathbf{b}$：$y_i = \frac{1}{L_{ii}}\left(b_i - \sum_{k=1}^{i-1} L_{ik} y_k\right)$（$i=1\to n$）；
-  2. **后向代换（Backward Substitution）** 解 $\mathbf{L}^\top \mathbf{x} = \mathbf{y}$：$x_i = \frac{1}{L_{ii}}\left(y_i - \sum_{k=i+1}^{n} L_{ki} x_k\right)$（$i=n\to 1$）。
 
-**关键特性**：如果方程左边矩阵 $\mathbf{A}$ 不变，而右端项 $\mathbf{b}$ 反复变化（例如 ADMM 迭代 50 次，或混合精度迭代精修），只需做 **1 次 $O(n^3)$ 分解**，后续每次只需极便宜的 **$O(n^2)$ 三角代换**！
+稠密分解的主要工作约为 $\sum_{j=1}^n 2(j-1)(n-j)=n^3/3+O(n^2)$ 次浮点运算，乘法和加法分别计一次。每个右端的两次代换合计约 $2n^2$ 次浮点运算。
 
-#### 🧮 手算小例子 2：30 秒手算一个 $3\times 3$ 矩阵的 Cholesky 分解！
-对 $\mathbf{A} = \begin{bmatrix} 4 & 2 & 0 \\ 2 & 10 & 3 \\ 0 & 3 & 10 \end{bmatrix}$ 套用上面的左视递推公式（逐列从左到右算）：
-- **第 1 列（$j=1$）**：
-  $L_{11} = \sqrt{A_{11}} = \sqrt{4} = \mathbf{2}$；
-  $L_{21} = A_{21}/L_{11} = 2/2 = \mathbf{1}$；
-  $L_{31} = A_{31}/L_{11} = 0/2 = \mathbf{0}$。
-- **第 2 列（$j=2$）**：
-  $L_{22} = \sqrt{A_{22} - L_{21}^2} = \sqrt{10 - 1^2} = \mathbf{3}$；
-  $L_{32} = (A_{32} - L_{31}L_{21})/L_{22} = (3 - 0\times 1)/3 = \mathbf{1}$。
-- **第 3 列（$j=3$）**：
-  $L_{33} = \sqrt{A_{33} - L_{31}^2 - L_{32}^2} = \sqrt{10 - 0^2 - 1^2} = \mathbf{3}$。
+将 $LL^Tx=b$ 拆成 $Ly=b$ 和 $L^Tx=y$。前者第 $i$ 行只用到前 $i$ 项，后者只用到第 $i$ 项及其后的项。因此两个代换方向相反，
 
-得到 $\mathbf{L} = \begin{bmatrix} 2 & 0 & 0 \\ 1 & 3 & 0 \\ 0 & 1 & 3 \end{bmatrix}$！心算验算 $\mathbf{L}\mathbf{L}^\top$，每一个元素都一字不差还原出原矩阵 $\mathbf{A}$！
+```math
+\begin{aligned}
+y_i&=\frac{b_i-\sum_{k=1}^{i-1}L_{ik}y_k}{L_{ii}},
+&&i=1,\ldots,n,\\[2pt]
+x_i&=\frac{y_i-\sum_{k=i+1}^{n}L_{ki}x_k}{L_{ii}},
+&&i=n,\ldots,1.
+\end{aligned}
+```
 
----
+### 3.4 三阶矩阵的手算与回代
 
-## 4. 块矩阵 Schur 补（Schur Complement）：精确降维的核心武器
+下面同时列出原矩阵和待求的下三角因子，方便逐列核对。
 
-在多体物理仿真中，**Schur 补**出现了至少两次关键应用：
-1. 从速度-反力耦合的 KKT 系统消去速度 $\mathbf{u}^+$，导出纯约束空间的 **Delassus 矩阵 $\mathbf{D} = \mathbf{J}\mathbf{M}^{-1}\mathbf{J}^\top$**（Kamino 理论核心）；
-2. 在我们的方向 B 原创算法 **SRA-MP-NCP** 中，从 $(228 + 24) = 252$ 维 Delassus 系统中精确消去全部 228 个双边闭环关节变量，把非线性摩擦接触迭代压缩到极小的 **$24\times 24$ 接触 Schur 空间**！
+```math
+A=\begin{bmatrix}4&2&0\\2&10&3\\0&3&10\end{bmatrix},
+\qquad L=\begin{bmatrix}2&0&0\\1&3&0\\0&1&3\end{bmatrix}.
+```
+
+从左到右计算每一列，
+
+```math
+\begin{aligned}
+L_{11}&=\sqrt4=2, & L_{21}&=2/2=1,\quad L_{31}=0/2=0,\\[2pt]
+L_{22}&=\sqrt{10-1^2}=3, & L_{32}&=(3-0\cdot1)/3=1,\\[2pt]
+L_{33}&=\sqrt{10-0^2-1^2}=3.
+\end{aligned}
+```
+
+若 $b=(6,15,13)^T$，前代 $Ly=b$ 得 $y=(3,4,3)^T$，回代 $L^Tx=y$ 得 $x=(1,1,1)^T$。检查原矩阵三行之和正好是 $b$。
+
+## 4. Schur 补怎样消去一组未知量
+
+在刚体接触中，一次消元可以从速度方程得到约束空间的 Delassus 矩阵，再一次可把双边关节与接触变量分开。两次都需要核对被消去的块是否可逆。
 
 ### 4.1 严格推导
-考虑分块线性方程组（设左上块 $\mathbf{A} \in \mathbb{R}^{m\times m}$ 可逆）：
 
-$$\begin{bmatrix} \mathbf{A} & \mathbf{B} \\ \mathbf{C} & \mathbf{D} \end{bmatrix} \begin{bmatrix} \mathbf{x} \\ \mathbf{y} \end{bmatrix} = \begin{bmatrix} \mathbf{f} \\ \mathbf{g} \end{bmatrix}$$
+考虑分块线性方程组（设左上块 $\mathbf{A} \in \mathbb{R}^{m\times m}$ 可逆），
 
-展开为两个块方程：
+```math
+\begin{bmatrix} \mathbf{A} & \mathbf{B} \\ \mathbf{C} & \mathbf{D} \end{bmatrix} \begin{bmatrix} \mathbf{x} \\ \mathbf{y} \end{bmatrix} = \begin{bmatrix} \mathbf{f} \\ \mathbf{g} \end{bmatrix}
+```
 
-$$\text{(1)}\quad \mathbf{A}\mathbf{x} + \mathbf{B}\mathbf{y} = \mathbf{f}$$
+展开为两个块方程，
 
-$$\text{(2)}\quad \mathbf{C}\mathbf{x} + \mathbf{D}\mathbf{y} = \mathbf{g}$$
+$$
+\text{(1)}\quad \mathbf{A}\mathbf{x} + \mathbf{B}\mathbf{y} = \mathbf{f}
+$$
 
-**第一步（消元）**：由方程 (1) 左乘 $\mathbf{A}^{-1}$，将 $\mathbf{x}$ 精确表示为 $\mathbf{y}$ 的函数：
+$$
+\text{(2)}\quad \mathbf{C}\mathbf{x} + \mathbf{D}\mathbf{y} = \mathbf{g}
+$$
 
-$$\mathbf{x} = \mathbf{A}^{-1}(\mathbf{f} - \mathbf{B}\mathbf{y})$$
+方程 (1) 两边左乘 $\mathbf{A}^{-1}$，将 $\mathbf{x}$ 精确表示为 $\mathbf{y}$ 的函数，
 
-**第二步（代入降维）**：将上式代入方程 (2)：
+$$
+\mathbf{x} = \mathbf{A}^{-1}(\mathbf{f} - \mathbf{B}\mathbf{y})
+$$
 
-$$\mathbf{C}\mathbf{A}^{-1}(\mathbf{f} - \mathbf{B}\mathbf{y}) + \mathbf{D}\mathbf{y} = \mathbf{g}$$
+将上式代入方程 (2) 得
 
-整理含 $\mathbf{y}$ 的项到左侧、常数项到右侧：
+$$
+\mathbf{C}\mathbf{A}^{-1}(\mathbf{f} - \mathbf{B}\mathbf{y}) + \mathbf{D}\mathbf{y} = \mathbf{g}
+$$
 
-$$\underbrace{\left(\mathbf{D} - \mathbf{C}\mathbf{A}^{-1}\mathbf{B}\right)}_{\text{Schur 补 } \mathbf{S}} \mathbf{y} = \mathbf{g} - \mathbf{C}\mathbf{A}^{-1}\mathbf{f}$$
+整理含 $\mathbf{y}$ 的项到左侧、常数项到右侧，
+
+$$
+\underbrace{\left(\mathbf{D} - \mathbf{C}\mathbf{A}^{-1}\mathbf{B}\right)}_{\text{Schur 补 } \mathbf{S}} \mathbf{y} = \mathbf{g} - \mathbf{C}\mathbf{A}^{-1}\mathbf{f}
+$$
 
 我们称矩阵 $\mathbf{S} := \mathbf{D} - \mathbf{C}\mathbf{A}^{-1}\mathbf{B}$ 为块矩阵关于 $\mathbf{A}$ 的 **Schur 补**。
 
 ### 4.2 对称正定情形下的 Cholesky 高效计算形式
-在物理仿真中，原分块矩阵通常是对称的（$\mathbf{C} = \mathbf{B}^\top$）且 $\mathbf{A} \succ \mathbf{0}$。此时**绝不能显式求逆矩阵 $\mathbf{A}^{-1}$**！正确的高效算法如下：
 
-1. 对 $\mathbf{A}$ 做一次 Cholesky 分解：$\mathbf{A} = \mathbf{L}\mathbf{L}^\top$；
-2. 解三角矩阵方程 $\mathbf{L}\mathbf{Y} = \mathbf{B}$（即 $\mathbf{Y} = \mathbf{L}^{-1}\mathbf{B}$）与三角向量方程 $\mathbf{L}\mathbf{y}_0 = \mathbf{f}$（即 $\mathbf{y}_0 = \mathbf{L}^{-1}\mathbf{f}$）；
-3. 代入 Schur 补公式，利用 $\mathbf{A}^{-1} = (\mathbf{L}\mathbf{L}^\top)^{-1} = \mathbf{L}^{-\top}\mathbf{L}^{-1}$：
+若 $C=B^T$ 且 $A\succ0$，可以复用 Cholesky 分解，避免显式形成 $A^{-1}$。
 
-$$\mathbf{S} = \mathbf{D} - \mathbf{B}^\top \mathbf{L}^{-\top}\mathbf{L}^{-1}\mathbf{B} = \mathbf{D} - (\mathbf{L}^{-1}\mathbf{B})^\top (\mathbf{L}^{-1}\mathbf{B}) = \mathbf{D} - \mathbf{Y}^\top \mathbf{Y}$$
+1. 对 $\mathbf{A}$ 做一次 Cholesky 分解，得到 $\mathbf{A} = \mathbf{L}\mathbf{L}^\top$。
+2. 解三角矩阵方程 $\mathbf{L}\mathbf{Y} = \mathbf{B}$（即 $\mathbf{Y} = \mathbf{L}^{-1}\mathbf{B}$）与三角向量方程 $\mathbf{L}\mathbf{y}_0 = \mathbf{f}$（即 $\mathbf{y}_0 = \mathbf{L}^{-1}\mathbf{f}$）。
+3. 代入 Schur 补公式，利用 $\mathbf{A}^{-1} = (\mathbf{L}\mathbf{L}^\top)^{-1} = \mathbf{L}^{-\top}\mathbf{L}^{-1}$，
 
-$$\tilde{\mathbf{g}} = \mathbf{g} - \mathbf{B}^\top \mathbf{L}^{-\top}\mathbf{L}^{-1}\mathbf{f} = \mathbf{g} - \mathbf{Y}^\top \mathbf{y}_0$$
+$$
+\mathbf{S} = \mathbf{D} - \mathbf{B}^\top \mathbf{L}^{-\top}\mathbf{L}^{-1}\mathbf{B} = \mathbf{D} - (\mathbf{L}^{-1}\mathbf{B})^\top (\mathbf{L}^{-1}\mathbf{B}) = \mathbf{D} - \mathbf{Y}^\top \mathbf{Y}
+$$
 
-4. 解出 $\mathbf{y}$ 后，**反推恢复 $\mathbf{x}$** 时同样无需 $\mathbf{A}^{-1}$，只需解一次上三角方程：
+$$
+\tilde{\mathbf{g}} = \mathbf{g} - \mathbf{B}^\top \mathbf{L}^{-\top}\mathbf{L}^{-1}\mathbf{f} = \mathbf{g} - \mathbf{Y}^\top \mathbf{y}_0
+$$
 
-$$\mathbf{L}^\top \mathbf{x} = \mathbf{L}^{-1}(\mathbf{f} - \mathbf{B}\mathbf{y}) = \mathbf{y}_0 - \mathbf{Y}\mathbf{y}$$
+4. 解出 $\mathbf{y}$ 后，**反推恢复 $\mathbf{x}$** 时同样无需 $\mathbf{A}^{-1}$，只需解一次上三角方程，
 
-### 4.3 关键定理：SPD 的 Schur 补仍是 SPD！
-**证明**：若分块矩阵 $\mathbf{M} = \begin{bmatrix} \mathbf{A} & \mathbf{B} \\ \mathbf{B}^\top & \mathbf{D} \end{bmatrix} \succ \mathbf{0}$，则对任意非零向量 $\mathbf{y} \in \mathbb{R}^k$，取特殊向量 $\mathbf{z} = \begin{bmatrix} -\mathbf{A}^{-1}\mathbf{B}\mathbf{y} \\ \mathbf{y} \end{bmatrix} \ne \mathbf{0}$，计算二次型：
+$$
+\mathbf{L}^\top \mathbf{x} = \mathbf{L}^{-1}(\mathbf{f} - \mathbf{B}\mathbf{y}) = \mathbf{y}_0 - \mathbf{Y}\mathbf{y}
+$$
 
-$$\begin{aligned}
-0 < \mathbf{z}^\top \mathbf{M} \mathbf{z} &= \begin{bmatrix} -\mathbf{y}^\top \mathbf{B}^\top \mathbf{A}^{-1} & \mathbf{y}^\top \end{bmatrix} \begin{bmatrix} \mathbf{A}(-\mathbf{A}^{-1}\mathbf{B}\mathbf{y}) + \mathbf{B}\mathbf{y} \\ \mathbf{B}^\top(-\mathbf{A}^{-1}\mathbf{B}\mathbf{y}) + \mathbf{D}\mathbf{y} \end{bmatrix} \\
-&= \begin{bmatrix} -\mathbf{y}^\top \mathbf{B}^\top \mathbf{A}^{-1} & \mathbf{y}^\top \end{bmatrix} \begin{bmatrix} \mathbf{0} \\ (\mathbf{D} - \mathbf{B}^\top \mathbf{A}^{-1}\mathbf{B})\mathbf{y} \end{bmatrix} \\
-&= \mathbf{y}^\top \mathbf{S} \mathbf{y}
-\end{aligned}$$
+### 4.3 整体正定时，Schur 补仍正定
 
-因此 **$\mathbf{S} \succ \mathbf{0}$ 严格对称正定**！这保证了我们在方向 B 把闭环系统凝聚到接触空间 $\mathbf{S}_{cc}$ 后，仍可直接对 $\mathbf{S}_{cc}$ 做无忧的 Cholesky 分解与稳健 ADMM/Anderson 求解。
+设对称分块矩阵满足
 
-#### 🧮 手算小例子 3：用同一个 $3\times 3$ 矩阵秒懂 Schur 补降维！
-把上面例子的 $3\times 3$ 矩阵切成左上 $2\times 2$ 块（假想为“双边关节” $\mathbf{A}_{11}$）和右下 $1\times 1$ 块（假想为“接触点” $D$）：
-$$\mathbf{A}_{11} = \begin{bmatrix} 4 & 2 \\ 2 & 10 \end{bmatrix}, \quad \mathbf{B} = \begin{bmatrix} 0 \\ 3 \end{bmatrix}, \quad D = 10$$
-1. 前面已经算过左上块的 Cholesky 因子 $\mathbf{L}_1 = \begin{bmatrix} 2 & 0 \\ 1 & 3 \end{bmatrix}$；
-2. 解下三角方程 $\mathbf{L}_1 \mathbf{y} = \mathbf{B}$：$2y_1 = 0 \implies y_1 = 0$；$1\cdot 0 + 3y_2 = 3 \implies y_2 = 1$，得 $\mathbf{y} = [0, 1]^\top$；
-3. 算出 $1\times 1$ Schur 补：
-   $$S = D - \mathbf{y}^\top \mathbf{y} = 10 - (0^2 + 1^2) = \mathbf{9}$$
-**惊人的呼应**：回头看手算例子 2 中的 $L_{33} = 3$——$L_{33}^2 = \mathbf{9}$ 正好就是 $S$！本质上，**Cholesky 分解每消去一列，剩下的右下角子矩阵就是当前的 Schur 补！** 方向 B 的双边 Schur 凝聚就是“先把 228 个线性闭环一次性消元打包，只留 24 维接触 Schur 补做非线性迭代”！
+```math
+M=\begin{bmatrix}A&B\\B^T&D\end{bmatrix}\succ0 .
+```
 
----
+对 $y\ne0$ 取 $z=(-A^{-1}By,y)^T$，这里用逗号表示块堆叠。直接相乘，
 
-## ✅ 本章自检清单
-1. 为什么隐式动力学系统 $\mathbf{M} + \Delta t^2 \mathbf{K}$ 必然是 SPD，从而使线性方程求解等价于最小化能量范数误差？
-2. 为什么 $\kappa(\mathbf{A}) = 10^7$ 的系统在 FP32 下必然损失 6–7 位有效数字？
-3. 给定 $\mathbf{A} = \mathbf{L}\mathbf{L}^\top$，请不看正文写出精确计算 $\mathbf{S} = \mathbf{D} - \mathbf{B}^\top \mathbf{A}^{-1}\mathbf{B}$ 并由 $\mathbf{y}$ 恢复 $\mathbf{x}$ 的三步公式。
+```math
+Mz=\begin{bmatrix}0\\(D-B^TA^{-1}B)y\end{bmatrix},
+\qquad 0<z^TMz=y^TSy .
+```
+
+若整体只半正定而 $A$ 仍正定，同一证明只能得到 $S\succeq0$。若 $A$ 奇异，不能照抄以上消元。闭环里的冗余约束正是一个例子，见 [4.2](../04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md)。
+
+### 4.4 回到第 3 节的三阶矩阵
+
+把上面例子的 $3\times 3$ 矩阵切成左上 $2\times 2$ 块（假想为“双边关节” $\mathbf{A}_{11}$）和右下 $1\times 1$ 块（假想为“接触点” $D$），
+
+```math
+\mathbf{A}_{11} = \begin{bmatrix} 4 & 2 \\ 2 & 10 \end{bmatrix}, \quad \mathbf{B} = \begin{bmatrix} 0 \\ 3 \end{bmatrix}, \quad D = 10
+```
+
+左上块的 Cholesky 因子 $L_1$ 是上面 $L$ 的左上二阶子块，两行分别为 $(2,0)$ 和 $(1,3)$。
+
+解下三角方程 $L_1 Y=B$。由 $2Y_1=0$ 得 $Y_1=0$，再由 $Y_1+3Y_2=3$ 得 $Y_2=1$，故 $Y=(0,1)^T$。
+
+于是剩余的一阶 Schur 补为
+
+$$
+S = D - \mathbf{Y}^\top \mathbf{Y} = 10 - (0^2 + 1^2) = \mathbf{9}
+$$
+
+这里 $S=9=L_{33}^2$。分解前两列后，最后一次开方用的正是剩余 Schur 补。
+
+## 自测
+
+1. 把第 3 节的 $b$ 换成 $(0,3,10)^T$，矩阵不变。应重算什么？
+2. 为什么把 $A$ 乘以正数 $100$ 不能改善它的二范数条件数？
+3. 若 $J$ 有两行完全相同， $M\succ0$， $JM^{-1}J^T$ 是否正定？
+
+<details>
+<summary>核对答案</summary>
+
+1. 复用 $L$，重做两次代换。新右端恰为矩阵第三列，所以解为 $(0,0,1)^T$。
+2. 最大、最小特征值同比放大，比例不变。
+3. 两行差对应非零向量 $p$ 使 $J^Tp=0$，所以 $p^TJM^{-1}J^Tp=0$。该矩阵半正定且奇异。
+
+</details>
 
 > **下一篇**：[1.2 数值优化与约束 KKT 理论](02-optimization-and-kkt-theory.md)

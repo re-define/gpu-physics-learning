@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>两个线程的一轮更新 · GPU 物理仿真</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --paper:#f6f7f5; --ink:#172e36; --sub:#486069; --line:#c7d3d3; --panel:#fff;
+  --a:#135596; --b:#9b4521; --green:#156458; --hilite:#e0f2ec;
+}
+@media (prefers-color-scheme:dark) {
+  :root { --paper:#101a20; --ink:#e5edf1; --sub:#b2c5ca; --line:#3d555f; --panel:#18272f;
+    --a:#8ac2ff; --b:#ffaf87; --green:#89e4cb; --hilite:#153932; }
+}
+* {box-sizing:border-box}
+body {margin:0;background:var(--paper);color:var(--ink);font:16px/1.68 system-ui,"Microsoft YaHei",sans-serif}
+main {max-width:940px;margin:auto;padding:32px 24px}
+section {margin-top:22px}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(1.45rem,3.4vw,2rem);line-height:1.4;letter-spacing:.01em}
+h2 {font-size:1.07rem;margin-bottom:10px}
+p {color:var(--sub)}
+.kicker {color:var(--green);font-weight:650;font-size:.84rem;letter-spacing:.1em;margin-bottom:5px}
+header p {margin-top:8px}
+.num,output,td,button,select {font-variant-numeric:tabular-nums}
+.math {font-family:"Cambria Math",Georgia,"Times New Roman",serif;font-size:1.12em}
+.controls,.stepper,.count {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.controls {justify-content:space-between;border-block:1px solid var(--line);padding:14px 0}
+label {font-weight:550}
+button,select {min-height:44px;cursor:pointer;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit}
+button:focus-visible,select:focus-visible {outline:3px solid var(--a);outline-offset:2px}
+button:disabled {opacity:.46;cursor:default}
+button:enabled:hover {background:var(--hilite)}
+output {font-weight:650;color:var(--green)}
+.board {background:var(--panel);border-radius:12px;padding:22px;border:1px solid var(--line)}
+.grid {display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:stretch;text-align:center}
+.cell {border:1px solid var(--line);border-radius:7px;padding:10px 4px;overflow-wrap:anywhere}
+.cell b {display:block;font-size:clamp(1.2rem,3.8vw,1.65rem);font-weight:600;line-height:1.4}
+.a {color:var(--a)}
+.b {color:var(--b)}
+.small {font-size:.875rem;color:var(--sub)}
+.cross {width:100%;height:48px;display:block;overflow:visible}
+.cross path {stroke:currentColor;fill:none;stroke-width:2}
+.thread {border:1px dashed var(--line);padding:8px 3px;border-radius:6px}
+.thread span {display:block}
+.thread .math {font-size:clamp(1rem,2.5vw,1.24rem);overflow-wrap:anywhere}
+.arrows {font-size:1.4rem;line-height:1.5}
+.lead {display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+#updated {background:var(--hilite);border-radius:6px;padding:10px 14px;margin-top:14px;color:var(--green)}
+table {border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}
+tr {border-bottom:1px solid var(--line)}
+th,td {font-weight:400;padding:6px 9px}
+thead {font-size:.9rem;color:var(--sub)}
+th:first-child,td:first-child {text-align:left}
+tr.current {background:var(--hilite);color:var(--green)}
+tr.current th,tr.current td {font-weight:650}
+.compare {display:flex;gap:16px;justify-content:space-between;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}
+footer {margin-top:22px;border-top:1px solid var(--line);padding-top:12px}
+@media(max-width:520px) {
+  main {padding:18px 12px}
+  .board {padding:12px 9px}
+  .stepper {gap:6px;justify-content:space-between;width:100%}
+  button,select {padding:4px 9px}
+  th,td {padding:6px 3px}
+  table,thead {font-size:.82rem}
+  .cross {height:38px}
+  .grid {gap:6px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="kicker">0.2　/　JACOBI 迭代</div>
+  <h1>两个线程的一轮更新</h1>
+  <p>两个单位质量的质点由一根劲度系数为 4 N/m 的弹簧连接。初始位移为 (1, 0) m，速度为零。下面各轮都在求同一个物理步的末位置。</p>
+</header>
+<section class="controls" aria-label="参数与迭代">
+  <div class="count">
+    <label for="step">物理步长 <i>h</i></label>
+    <select id="step"><option value="8">1/8 秒</option><option value="4" selected>1/4 秒</option><option value="2">1/2 秒</option></select>
+  </div>
+  <div class="stepper">
+    <button type="button" id="prev" disabled>上一轮</button>
+    <output id="round" aria-live="polite">第 1 / 6 轮</output>
+    <button type="button" id="next">下一轮</button>
+  </div>
+</section>
+<section class="board">
+  <div class="lead">
+    <h2>两份数组，一次交换</h2>
+    <span id="equation" class="math num"></span>
+  </div>
+  <div class="grid">
+    <div class="cell a">旧值 y₀<b class="num" id="old0"></b></div>
+    <div class="cell b">旧值 y₁<b class="num" id="old1"></b></div>
+  </div>
+  <svg class="cross" viewBox="0 0 100 48" preserveAspectRatio="none" role="img" aria-label="线程 0 读取旧值 1，线程 1 读取旧值 0">
+    <path class="a" vector-effect="non-scaling-stroke" d="M25 0 C25 20 75 28 75 45"/>
+    <path class="b" vector-effect="non-scaling-stroke" d="M75 0 C75 20 25 28 25 45" stroke-dasharray="6 3"/>
+  </svg>
+  <div class="grid">
+    <div class="thread">
+      <span class="small">线程 0 读旧 y₁</span>
+      <span class="math num" id="expr0"></span>
+    </div>
+    <div class="thread">
+      <span class="small">线程 1 读旧 y₀</span>
+      <span class="math num" id="expr1"></span>
+    </div>
+  </div>
+  <div class="grid arrows" aria-hidden="true"><div>↓</div><div>↓</div></div>
+  <div class="grid">
+    <div class="cell a">新值 y₀<b class="num" id="new0"></b></div>
+    <div class="cell b">新值 y₁<b class="num" id="new1"></b></div>
+  </div>
+  <p id="updated" aria-live="polite"></p>
+</section>
+<section>
+  <div class="compare">
+    <h2>与直接消元的解对照</h2>
+    <span class="math" id="exact"></span>
+  </div>
+  <table aria-label="Jacobi 近似和真实残差的无穷范数">
+    <thead><tr><th scope="col">轮次</th><th scope="col">y₀ (m)</th><th scope="col">y₁ (m)</th><th scope="col">最大残差</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="small">最大残差取 b − Ay 各分量的绝对值的最大值，单位 kg·m。表内小数作显示舍入，后续计算使用未舍入值。</p>
+</section>
+<footer>
+  <p id="ratio"></p>
+  <p class="small">推导见 0.2 第 3、4 节。图中的方程已同乘 1/(h²k)，残差按缩放前的方程计算。</p>
+</footer>
+<noscript>需启用 JavaScript 才能查看逐轮变化。0.2 正文的手算表包含同一组结果。</noscript>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const set = (id,v) => { el(id).textContent = v; };
+const fmt = x => x !== 0 && Math.abs(x) < 0.000001
+  ? x.toExponential(2) : String(Number(x.toFixed(7)));
+const last = 6;
+let j = 1;
+function draw() {
+  const d = Number(el("step").value);
+  const a = d * d / 4; // m / (h² k)
+  const c = 1/a;
+  const y = [[1, 0]];
+  for (let n = 1; n <= last; ++n) {
+    const [u, v] = y[n - 1];
+    y.push([(a + v)/(a + 1), u/(a + 1)]);
+  }
+  const [u, v] = y[j-1];
+  const [p, q] = y[j];
+  el("prev").disabled = j === 1;
+  el("next").disabled = j === last;
+  set("round", "第 " + j + " / " + last + " 轮");
+  set("equation", (a+1)+"y₀ − y₁ = "+a+"，−y₀ + "+(a+1)+"y₁ = 0");
+  set("old0", fmt(u)); set("old1", fmt(v));
+  set("expr0","("+a+" + "+fmt(v)+") / "+(a+1));
+  set("expr1",fmt(u)+" / "+(a+1));
+  set("new0",fmt(p)); set("new1",fmt(q));
+  set("updated","两个线程都读第 "+(j-1)+" 轮。若线程 1 提前读了新 y₀，会写出 "+
+       fmt(p/(a+1))+"，本轮应写 "+fmt(q)+"。");
+  set("exact", "y* = ("+(a+1)+"/"+(a+2)+", 1/"+(a+2)+") m");
+  set("ratio","每轮收缩因子为 1/"+(a+1)+"。步长越大，本例的迭代收敛越慢。切换步长也会改变目标时刻和直接解。");
+  const rows = el("rows");
+  rows.replaceChildren();
+  y.forEach(([x0,x1],n) => {
+    const r = Math.max(Math.abs(1-(1+c)*x0+c*x1), Math.abs(c*x0-(1+c)*x1));
+    const row = rows.insertRow();
+    if (n === j) { row.className = "current"; row.setAttribute("aria-current","step"); }
+    const label = document.createElement("th");
+    label.scope = "row";
+    label.textContent = n === 0 ? "初始" : n === j ? "→ "+n : String(n);
+    row.append(label);
+    for (const x of [x0,x1,r]) row.insertCell().textContent = fmt(x);
+  });
+}
+el("step").addEventListener("change",draw);
+el("prev").addEventListener("click",()=>{ if (j>1) { --j; draw(); } });
+el("next").addEventListener("click",()=>{ if (j<last) { ++j; draw(); } });
+draw();
+</script>
+</body>
+</html>

@@ -1,143 +1,144 @@
-# 0.0 零基础总导读：物理引擎 1 帧全流程、数学记号速成与全书术语速查手册
+# 0.0 导读：一个物理步、三类并行与常用记号
 
-> **给零基础读者的定心丸**：如果你看到 $\mathbf{J}\mathbf{M}^{-1}\mathbf{J}^\top$、$\nabla^2 \Psi(\mathbf{x})$、`KKT`、`Warp`、`Schur 补` 这些词感到发怵，完全正常——**任何专家在第一天看到它们时都一样**。本手册专门作为全书的“第 0 课”和“随身字典”：用 15 分钟先帮你建立**物理仿真到底在算什么**的全局画面，再把全书用到的数学记号和专有名词逐一翻译成直白语言。以后读任何章节卡壳时，随时翻回这里查表即可！
+[全书目录](README.md) · [开始第一个推导](00-primer/01-from-motion-to-derivatives.md) · [按步骤手算一遍](00-primer/02-two-particles-one-step.md)
 
----
+如果第一次接触导数和矩阵，先读第 1 节，然后转到 [0.1](00-primer/01-from-motion-to-derivatives.md)。其余部分是一份查阅用的索引，遇到新符号再回来查即可。
 
-## 1. 先看全景：GPU 物理引擎在“1 帧画面”里到底干了什么？
+## 1. 一个物理步到底算什么
 
-当你玩游戏或看机器人仿真视频时，屏幕每秒刷新 60 帧（每帧约 `16.7 ms`）。在这短短十几毫秒内，物理引擎会把时间切成更小的**时间步（Time Step / Substep）** $\Delta t$（例如 $\Delta t = 1/200\text{ s} = 5\text{ ms}$），在每一个时间步里循环执行一条高度统一的“五段式流水线”：
+已知时刻 $t_n$ 的状态，求 $t_n+h$ 的状态。最简单的质点状态由位置 $x^n$ 和速度 $v^n$ 组成， $h$ 是物理时间步长。渲染一帧画面可能经历几个物理步。机器人控制器也可以隔几个物理步才更新一次指令。**物理步、渲染帧、控制周期和求解器的一次迭代分别计数。**
 
-```mermaid
-flowchart LR
-    S1["1. 自由预测<br/>只看惯性和重力/控制力<br/>算出“没有碰撞时”物体想去哪"] --> S2["2. 碰撞检测<br/>Broad-Phase (LBVH) 粗筛<br/>Narrow-Phase / CCD 精算接触点"]
-    S2 --> S3["3. 组装数学方程<br/>把弹性、关节、摩擦写成<br/>线性系统 Ax=b 或约束优化问题"]
-    S3 --> S4["4. GPU 核心求解器 (最耗时!)<br/>PCG / V-Cycle / ADMM / Newton<br/>算出每个物体的位移或接触反力"]
-    S4 --> S5["5. 状态积分更新<br/>更新位置 x、四元数 q、速度 v<br/>输出下一帧画面或 RL 奖励"]
+例如，控制周期是 $0.02$ 秒，物理步长是 $0.005$ 秒，一次动作覆盖 $4$ 个物理步。若每个物理步内部做 $8$ 轮迭代，累计 $32$ 轮求解后，物理时间只过去 $0.02$ 秒。
+
+### 一种常见的隐式时间步
+
+| 阶段 | 已知量与输出 | GPU 可以怎样分工 | 什么必须等 |
+|---|---|---|---|
+| 自由预测 | 由 $x^n,v^n$ 和已知外力得到预测状态 | 每质点或每刚体一个任务 | 所需的旧状态和控制量准备好 |
+| 接触检测 | 从几何和运动范围得到候选对、距离、法向 | 按包围盒、图元对并行 | 生成候选、计数和分配存储 |
+| 计算力或方程 | 单元势能、关节、接触形成梯度、矩阵或算子 | 每条弹簧、单元、接触对各算一份 | 合并写向同一自由度的贡献 |
+| 求解 | 解出新位置、速度或接触冲量 | 行乘法、局部投影、独立世界 | 邻域迭代、全局点积或线搜索 |
+| 提交状态 | 由接受的结果更新位置、速度、姿态 | 分量或刚体并行写入 | 下一步需要的量全部有效 |
+
+有些模型不需要碰撞检测，显式方法也可能没有全局求解。采用 Newton 法时，接触、组装和求解会随当前近似反复更新。算法的耗时分布取决于场景，不能事先认定哪个阶段最慢。
+
+### 三个并行尺度
+
+1. **世界之间**。两个独立机器人场景可以分别推进。若把多个世界排在一段数组中，要保留世界边界。
+2. **同一世界内**。不同单元可以同时计算局部贡献。若都要写一个顶点，需要分组、原子累加或按顶点收集。
+3. **同一算子内**。一个点积可由多个线程分别相乘，再经过树形归约得到一个标量。使用该标量的下一步必须等待归约完成。
+
+学习时先给每个量标注“哪个世界、哪个时间步、哪轮迭代、哪个元素”。[0.3 逐线程走读](00-primer/03-from-equations-to-gpu.md)会把这四个问题具体化。
+
+## 2. 符号、维度和单位
+
+正文常用粗体表示向量和矩阵，部分推导为简洁省略粗体。形状和本节的定义比字母大小写更可靠。默认向量为列向量。教学代码从 0 编号，部分数学求和从 1 开始，以求和上下限为准。
+
+| 记号 | 定义与读法 |
+|---|---|
+| $a\in\mathbb R$， $x\in\mathbb R^n$， $A\in\mathbb R^{m\times n}$ | 实数、含 $n$ 个分量的列向量、 $m$ 行 $n$ 列的矩阵 |
+| $x_i^n$， $y_i^{(j)}$ | 第 $n$ 个物理时刻的分量 $i$，或当前方程第 $j$ 轮近似的分量 $i$。 $h^2$ 则是步长的平方 |
+| $\dot x,\ddot x$ | 位置对时间的一阶、二阶导数，即速度和加速度 |
+| $A^T$ 或 $A^\top$ | 转置，$`(A^T)_{ij}=A_{ji}`$。 $(AB)^T=B^TA^T$ |
+| $I,A^{-1},\operatorname{diag}(a,b)$ | 单位矩阵、可逆方阵的逆、对角线为 $a,b$ 的对角矩阵。 $A^{-1}b$ 在算法里通常意为解 $Ax=b$ |
+| $u^Tv=\sum_i u_iv_i$ | 内积，输出标量。力与速度的内积是瞬时功率，单位瓦特 |
+| $uv^T$， $u\times v$ | 前者是元素为 $u_iv_j$ 的矩阵，后者是三维向量叉积，常见于力矩 |
+| $x^TAx$ | 二次型，先算 $Ax$，再与 $x$ 做内积。动能为 $\tfrac12v^TMv$ |
+| $\lVert x\rVert_2,\lVert x\rVert_\infty$ | 欧氏长度 $\sqrt{\sum_i x_i^2}$ 与最大绝对分量 $\max_i\lvert x_i\rvert$ |
+| $\lVert A\rVert_F,\lVert A\rVert_2$ | 元素平方和开根号，以及最大长度放大倍数 $\max_{x\ne0}\lVert Ax\rVert_2/\lVert x\rVert_2$ |
+| $A\succ0,A\succeq0$ | 对称正定、对称半正定。前者对任意 $x\ne0$ 有 $x^TAx\gt 0$，后者允许等于零 |
+| $\lVert x\rVert_A$ | 当 $A\succ0$ 时为 $\sqrt{x^TAx}$，称能量范数 |
+| $\det A,\operatorname{tr}A$ | 方阵的行列式与迹。行列式表示有向体积缩放，迹为对角线元素之和 |
+| $\arg\min_x f(x)$， $\min_x f(x)$ | 取最小值的自变量集合与最小值。解唯一时常直接写那个点 |
+| $\text{s.t.}$， $0\le a\perp b\ge0$ | “满足约束”。互补条件表示 $a,b\ge0$ 且 $ab=0$，允许两者都为零 |
+| $\Pi_{\mathcal K}(z)$ | 对非空闭凸集 $\mathcal K$，到 $z$ 的欧氏距离最小的点 |
+| $O(n^2)$， $o(h^2)$ | 前者是渐近上界，后者表示除以 $h^2$ 后在 $h\to0$ 时趋于零。二者都不直接给出运行时间 |
+
+### 怎样读梯度、雅可比与 Hessian
+
+对标量函数 $f:\mathbb R^n\to\mathbb R$ 和向量函数 $c:\mathbb R^n\to\mathbb R^m$，
+
+$$
+(\nabla f)_i=\frac{\partial f}{\partial x_i},\qquad
+J_{ij}=\frac{\partial c_i}{\partial x_j},\qquad
+H_{ij}=\frac{\partial^2 f}{\partial x_i\partial x_j}.
+$$
+
+梯度有 $n$ 个分量，雅可比有 $m$ 行 $n$ 列，Hessian 为 $n\times n$。对小位移 $p$， $Jp$ 近似约束变化， $Hp$ 近似梯度变化。若 $A$ 对称，取 $f(x)=\tfrac12x^TAx-b^Tx$，则
+
+```math
+\begin{aligned}
+f(x+p)-f(x)
+&=\tfrac12(x^TAp+p^TAx)+\tfrac12 p^TAp-b^Tp\\[2pt]
+&=(Ax-b)^Tp+\tfrac12p^TAp .
+\end{aligned}
 ```
 
-**用一句大白话概括物理仿真的本质**：
-> 第 1 步先假装世界里没有障碍物、没有关节拉扯，让所有物体按牛顿惯性各自飞一小步；第 2 步检查“哎呀，谁撞到地板了？谁的关节快脱臼了？布料是不是要穿模了？”；第 3 步把这些“不能穿模、不能拉断、要遵守摩擦力”的规则写成数学方程；**第 4 步（全书最核心的战场！）** 在 GPU 上以微秒/毫秒级速度把方程解出来，求出刚好能顶住碰撞、拉住关节的力或位移；第 5 步把物体挪到新位置，一帧结束！
+一次项系数是梯度 $Ax-b$，二次项矩阵是 Hessian $A$。若 $A$ 不对称，二次型只保留 $\tfrac12(A+A^T)$。详细演算见 [0.1](00-primer/01-from-motion-to-derivatives.md)。
 
-### 本仓库三大前沿方向分别对应哪一类“难啃的骨头”？
-| 方向 | 典型物理对象 | 最难的数学/计算痛点 | 代表基线与我们的原创 SOTA |
-| :--- | :--- | :--- | :--- |
-| **方向 A** | 极硬塑料/金属与软硅胶、高密布料混合碰撞 | 刚度相差 $10^5\text{–}10^7$ 倍 + 绝对不允许穿模 $\implies$ 超大型稀疏病态方程 $\mathbf{A}\mathbf{x}=\mathbf{b}$ | `Stiff-GIPC` $\to$ `Ritz-Cheb-IPC` + `Zero-Sync Atomic PCG` + `Cheb(2)-V-Cycle` |
-| **方向 B** | 带闭环连杆的双足/四足/并联机器人硬接触 | 闭环过约束（矩阵条件数达 $10^7\text{–}10^{12}$）+ 非光滑三维库仑摩擦锥 | `Kamino (Newton)` $\to$ `Warp-Parallel SRA-MP-NCP` + `Sparse P-BIR` |
-| **方向 C** | 同时跑 2,048–4,096 个并发机器人的强化学习训练 | 每步只耗时几毫秒，CPU 启动延迟与“少数重接触世界拖慢整张 GPU”成主瓶颈 | `MuJoCo Warp / InstantMimic` $\to$ `WC-Mimic` (`BA-WarmStart / TriGuard` + `LPT WC-Newton`) |
+### 怎样读 $JM^{-1}J^T$
 
----
+设速度 $u\in\mathbb R^n$，约束空间冲量 $\lambda\in\mathbb R^m$， $J$ 为 $m\times n$，质量矩阵 $M$ 为 $n\times n$。从右向左做三步。
 
-## 2. 零基础数学记号 10 分钟速成
+1. $J^T\lambda$ 得到作用于系统的广义冲量，维度 $n$。转置来自内积恒等式 $\lambda^T(Ju)=(J^T\lambda)^Tu$。
+2. 解 $M\Delta u=J^T\lambda$，得到速度改变量，维度 $n$。
+3. $J\Delta u$ 得到约束点相对速度的改变量，维度 $m$。因此映射 $D=JM^{-1}J^T$ 是 $m\times m$ 的 Delassus 算子。
 
-只要读懂下面这 5 张卡片，后面所有章节的公式都能逐项拆解、不再发怵。
+例如两个单位质量， $J=[-1,\ 1]$， $M=I$，则 $D=2$。施加 $`1\ \mathrm{N\,s}`$ 的相对冲量，左点速度减 $1$、右点速度增 $1$，相对速度共增 $2\ \mathrm{m/s}$。
 
-### 卡片 1：标量、向量与矩阵的排版约定
-全书严格遵守统一的视觉排版规则，一眼就能分清变量的维度：
-- **普通斜体字母**（如 $a, h, \alpha, \lambda, m, \mu$）：**标量**（单个实数，例如质量 $m=2.5\text{ kg}$、时间步 $h=0.005\text{ s}$）；
-- **加粗小写字母**（如 $\mathbf{x}, \mathbf{v}, \mathbf{g}, \boldsymbol{\lambda}$）：**列向量**（一竖排实数，默认维度为 $n \times 1$）。例如 3D 空间里的一个点坐标 $\mathbf{x} = \begin{bmatrix} x_1 \\ x_2 \\ x_3 \end{bmatrix} \in \mathbb{R}^3$；
-- **加粗大写字母**（如 $\mathbf{A}, \mathbf{M}, \mathbf{J}, \mathbf{H}$）：**矩阵**（二维数表）。例如 $\mathbf{A} \in \mathbb{R}^{m \times n}$ 表示有 $m$ 行、$n$ 列的实矩阵，第 $i$ 行第 $j$ 列元素记作 $A_{ij}$；
-- **转置（Transpose）** $\mathbf{x}^\top, \mathbf{A}^\top$：把竖排变成横排，或把矩阵行列互换（$(A^\top)_{ij} = A_{ji}$）。
+### 读到同名字母时先看所在方程
 
-> **必记两条转置与求逆穿脱法则**（“穿鞋先穿袜，脱鞋先脱鞋”）：
-> $$(\mathbf{A}\mathbf{B})^\top = \mathbf{B}^\top \mathbf{A}^\top, \qquad (\mathbf{A}\mathbf{B})^{-1} = \mathbf{B}^{-1}\mathbf{A}^{-1}$$
+| 字母 | 常见的几种含义 | 如何区分 |
+|---|---|---|
+| $M$ | 质量矩阵或预条件矩阵 | $M\dot v=f$ 描述动力学， $Mz=r$ 出现在 PCG 迭代中 |
+| $J$ | 雅可比或形变的体积比 | $Ju$ 输出速度， $\det F=J$ 输出一个标量 |
+| $\lambda$ | 特征值、约束乘子、冲量或材料常数 | $Aq=\lambda q$ 与接触互补方程有不同定义 |
+| $r$ | 线性残差、接触残差、从质心到接触点的向量或奖励 | 先找到定义式，切勿跨章节比较绝对值 |
+| PD | 比例微分控制或投影动力学 | 一个产生控制力矩，一个交替做局部投影与全局求解 |
+| warp / Warp | GPU 线程束或 NVIDIA Warp 编程框架 | 前者描述硬件执行，后者用于编写内核 |
 
-### 卡片 2：内积、外积、二次型与向量范数
-设两个 $n$ 维列向量 $\mathbf{u} = [u_1, \dots, u_n]^\top$ 和 $\mathbf{v} = [v_1, \dots, v_n]^\top$：
+**乘子单位随离散方程改变。** 在 $M\Delta v=J^T\lambda$ 中，平移接触的 $\lambda$ 是冲量。在 $M\Delta v=hJ^T\lambda$ 中则是平均力。若用 $M\Delta x=J^T\lambda$ 表示一步位置修正，对同一个平移接触， $\lambda$ 的单位是 $`\mathrm{kg\,m}`$，需除以 $h$ 才能与冲量比较。
 
-| 记号 | 名称 | 展开定义 | 几何/物理直觉 |
-| :---: | :--- | :--- | :--- |
-| $\mathbf{u}^\top \mathbf{v}$ 或 $\langle \mathbf{u}, \mathbf{v} \rangle$ | **内积（点积）** | $\sum_{i=1}^n u_i v_i$（结果是 **1 个标量**） | 衡量两向量的对齐程度；$=0$ 表示严格垂直（正交）；力 $\mathbf{f}^\top \mathbf{v}$ 是功率！ |
-| $\mathbf{u}\mathbf{v}^\top$ | **外积（秩-1 矩阵）** | 第 $(i,j)$ 元为 $u_i v_j$（结果是 **$n\times n$ 矩阵**） | 常见于谱分解 $\sum \lambda_i \mathbf{q}_i \mathbf{q}_i^\top$ 与增量更新（如 BFGS/Hessian） |
-| $\mathbf{x}^\top \mathbf{A} \mathbf{x}$ | **二次型** | $\sum_{i=1}^n \sum_{j=1}^n A_{ij} x_i x_j$（结果是 **1 个标量**） | 物理上几乎永远对应**能量**！如动能 $\frac{1}{2}\mathbf{v}^\top \mathbf{M}\mathbf{v}$、弹簧弹性势能 $\frac{1}{2}\mathbf{x}^\top \mathbf{K}\mathbf{x}$ |
-| $\|\mathbf{x}\|_2$ | **欧氏 2-范数** | $\sqrt{x_1^2 + x_2^2 + \dots + x_n^2}$ | 向量在几何空间中的真实长度（勾股定理推广） |
-| $\|\mathbf{x}\|_\infty$ | **无穷范数（最大范数）** | $\max_{i} |x_i|$ | 衡量“最差的那一个分量偏了多少”（常用来检查最严苛的接触残差！） |
-| $\|\mathbf{A}\|_F$ | **Frobenius 范数** | $\sqrt{\sum_{i,j} A_{ij}^2}$ | 把矩阵所有元素拉直成一维向量后的 2-范数（FEM 变形梯度能量常用） |
-| $\|\mathbf{x}\|_{\mathbf{A}}$ | **$\mathbf{A}$-能量范数** | $\sqrt{\mathbf{x}^\top \mathbf{A} \mathbf{x}}$（要求 $\mathbf{A} \succ \mathbf{0}$） | 用物理刚度/能量作为“尺子”来量误差，PCG 的核心度量 |
+## 3. 术语索引
 
-### 卡片 3：多元微积分三剑客——梯度、雅可比与 Hessian
-在高中我们学过一元函数 $f(x)$ 的一阶导数 $f'(x)$（斜率）和二阶导数 $f''(x)$（凹凸曲率）。进入多维物理世界（例如一块布有 $n = 30{,}000$ 个坐标变量），它们对应升级为三个核心概念：
+### 数学与求解器
 
-1. **梯度（Gradient）** $\nabla f(\mathbf{x}) \in \mathbb{R}^n$：把标量函数 $f(\mathbf{x})$ 对每个变量 $x_i$ 的偏导数排成一列向量：
-   $$\nabla f(\mathbf{x}) = \begin{bmatrix} \frac{\partial f}{\partial x_1} \\ \vdots \\ \frac{\partial f}{\partial x_n} \end{bmatrix}$$
-   - **直觉**：如果你站在能量山坡上，$\nabla f$ 指向**上坡最陡**的方向，$-\nabla f$ 指向**下坡最陡**的方向。在物理学里，**保守力等于势能的负梯度** $\mathbf{f} = -\nabla \Psi(\mathbf{x})$（物体永远想往势能更低的地方滚！）。
+| 词 | 第一次遇到时抓住什么 | 详见 |
+|---|---|---|
+| SPD / PSD， $\kappa_2$ | 对称正定或半正定。对正定矩阵，二范数条件数等于最大与最小特征值之比 | [1.1](01-foundations/01-linear-algebra-and-conditioning.md) |
+| Cholesky，Schur 补 | 正定矩阵可分解为 $LL^T$。消去一组未知量后，剩余方程含 Schur 补 | [1.1](01-foundations/01-linear-algebra-and-conditioning.md) |
+| KKT，VI | Karush–Kuhn–Tucker 最优性条件和变分不等式。先核对可行性、约束资格及凸性 | [1.2](01-foundations/02-optimization-and-kkt-theory.md) |
+| Newton，EW | Newton 用局部线性系统求方向，Eisenstat–Walker 按外层进展调整内层求解精度 | [1.2](01-foundations/02-optimization-and-kkt-theory.md)、[3.2](03-domain-a-deformable-ipc/02-innovation-ritz-cheb-ipc.md) |
+| PCG | Preconditioned Conjugate Gradient，预条件共轭梯度。标准形式要求系统和固定的预条件算子对称正定 | [2.1](02-core-solvers/01-pcg-lanczos-and-deflation.md) |
+| Lanczos，Ritz，Deflation | 把大算子投到低维空间，以投影特征对近似谱信息。可用选出的子空间校正难消除的误差 | [2.1](02-core-solvers/01-pcg-lanczos-and-deflation.md) |
+| MAS，V-cycle，Chebyshev | 多级加性 Schwarz、粗细层依次校正和多项式平滑。需分别检查对称性与收缩性 | [2.2](02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) |
+| NCP，De Saxcé，PADMM | 非线性互补问题、非关联摩擦的速度修正、带近端项的交替方向乘子法 | [2.3](02-core-solvers/03-contact-ncp-coulomb-and-admm.md) |
+| AA，Ruiz，MP-IR | Anderson 利用残差历史，Ruiz 做行列缩放，混合精度迭代精修用较准的残差改进近似解 | [2.4](02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md) |
 
-2. **雅可比矩阵（Jacobian）** $\mathbf{J}(\mathbf{x}) \in \mathbb{R}^{m \times n}$：当函数输出本身也是向量 $\mathbf{c}(\mathbf{x}) = [c_1(\mathbf{x}), \dots, c_m(\mathbf{x})]^\top$（比如同时检查 $m$ 个关节或接触点的间隙）时，把每个分量的梯度横着排成 $m$ 行：
-   $$J_{ij} = \frac{\partial c_i}{\partial x_j}$$
-   - **直觉**：它把“物体怎么动（速度 $\dot{\mathbf{x}}$）”线性翻译成“约束间隙怎么变（$\dot{\mathbf{c}} = \mathbf{J}\dot{\mathbf{x}}$）”；反过来，它的转置 $\mathbf{J}^\top \boldsymbol{\lambda}$ 把“接触点上的推力 $\boldsymbol{\lambda}$”自动翻译成“施加在各个物体质心上的力和力矩”（详见 [1.5 节](01-foundations/05-3d-rotations-rigid-body-and-jacobians.md)）！
+### 力学、碰撞与控制
 
-3. **Hessian 矩阵（黑塞矩阵）** $\mathbf{H}(\mathbf{x}) = \nabla^2 f(\mathbf{x}) \in \mathbb{R}^{n \times n}$：标量函数 $f(\mathbf{x})$ 的全部二阶偏导数排成的方阵：
-   $$H_{ij} = \frac{\partial^2 f}{\partial x_i \partial x_j}$$
-   - **直觉**：它是高维空间的**弯曲程度（切线刚度矩阵）**。你可以把二次函数 $f(\mathbf{x}) = \frac{1}{2}\mathbf{x}^\top \mathbf{A}\mathbf{x} - \mathbf{b}^\top \mathbf{x}$ 记住作为“万能求导模板”：
-     $$\nabla\!\left(\frac{1}{2}\mathbf{x}^\top \mathbf{A}\mathbf{x} - \mathbf{b}^\top \mathbf{x}\right) = \mathbf{A}\mathbf{x} - \mathbf{b}, \qquad \nabla^2\!\left(\frac{1}{2}\mathbf{x}^\top \mathbf{A}\mathbf{x} - \mathbf{b}^\top \mathbf{x}\right) = \mathbf{A} \quad (\text{当 } \mathbf{A}=\mathbf{A}^\top)$$
-   *(动手验证：当 $n=1$ 时就是 $\frac{d}{dx}(\frac{1}{2}a x^2 - bx) = ax - b$，二阶导就是 $a$！矩阵求导本质上就是把高中一元求导优雅地写成向量形式。)*
+| 词 | 第一次遇到时抓住什么 | 详见 |
+|---|---|---|
+| DOF，FEM | 自由度表示独立运动分量。有限元法在网格单元上近似连续体，局部量要组装成全局量 | [1.3](01-foundations/03-computational-mechanics-basics.md) |
+| 约简坐标，最大坐标 | 前者利用关节结构减少未知速度，后者给每个刚体独立速度，再列关节约束 | [1.3](01-foundations/03-computational-mechanics-basics.md) |
+| $SO(3)$，四元数， $J$ | 三维旋转可用矩阵或单位四元数表示。速度雅可比把刚体速度映射到点或约束 | [1.5](01-foundations/05-3d-rotations-rigid-body-and-jacobians.md) |
+| AABB，LBVH，GJK | 轴对齐包围盒、线性包围体层次结构、凸形状相交或距离查询 | [1.7](01-foundations/07-collision-detection-bvh-and-ccd.md) |
+| CCD，ACCD | 连续碰撞检测关注一整段运动。加性 CCD 可给出保守推进步长 | [1.7](01-foundations/07-collision-detection-bvh-and-ccd.md) |
+| IPC，ABD | Incremental Potential Contact 以屏障和可行步长处理接触。Affine Body Dynamics 用仿射映射描述近刚性部件 | [3.1](03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) |
+| Delassus，P-BIR | 前者描述冲量与相对速度变化。后者是研究笔记中复用近端分解修正双边残差的方案 | [2.3](02-core-solvers/03-contact-ncp-coulomb-and-admm.md)、[4.2](04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md) |
+| PD，Decimation | 比例微分控制把位置与速度误差转为力矩。控制分频规定每次动作覆盖几个物理步 | [1.9](01-foundations/09-rl-ppo-and-pd-control-basics.md) |
+| MDP，GAE，PPO | 马尔可夫决策过程定义任务，广义优势估计从轨迹估计相对收益，近端策略优化更新策略 | [1.9](01-foundations/09-rl-ppo-and-pd-control-basics.md) |
+| XPBD，VBD，MPM，SPH | 依次从约束、顶点、粒子与网格、粒子邻域组织计算 | [6.5](06-research-reports/05-parallel-methods-survey.md) |
 
-### 卡片 4：优化与力学里高频出现的“神秘符号”翻译表
-| 符号 | 怎么读 / 什么意思 | 一句话大白话例子 |
-| :---: | :--- | :--- |
-| $\arg\min_{\mathbf{x}} f(\mathbf{x})$ | 使 $f(\mathbf{x})$ 取最小值的那个**自变量 $\mathbf{x}$** | $\min (x-3)^2 = 0$（最小值是 0），而 $\arg\min (x-3)^2 = 3$（在 $x=3$ 处取到） |
-| $\text{s.t.}$ | subject to（受约束于……） | $\min x^2\;\text{s.t.}\; x \ge 2$ 表示“在 $x \ge 2$ 的前提下求 $x^2$ 最小值” |
-| $\mathbf{A} \succ \mathbf{0}$ / $\mathbf{A} \succeq \mathbf{0}$ | 矩阵 $\mathbf{A}$ 对称正定（SPD）/ 对称半正定（PSD） | 能量碗开口严格向上（有唯一碗底）/ 碗底可能是平的 |
-| $0 \le a \perp b \ge 0$ | **互补条件**：$a \ge 0,\; b \ge 0$ 且 $a \cdot b = 0$ | 盒子与地板：要么离地（间隙 $b>0$，地板推力 $a=0$），要么贴地（$b=0$，$a \ge 0$） |
-| $\Pi_{\mathcal{K}}(\mathbf{z})$ | 把向量 $\mathbf{z}$ **欧氏投影**到集合 $\mathcal{K}$ 上 | 在允许集合 $\mathcal{K}$ 中找一个离 $\mathbf{z}$ 欧氏距离最近的点 |
-| $\operatorname{diag}(d_1,\dots,d_n)$ | 对角矩阵 | 主对角线放 $d_1,\dots,d_n$，其余位置全为 0 |
-| $\operatorname{tr}(\mathbf{A})$ | 矩阵的**迹（Trace）** | 主对角线元素之和 $\sum_i A_{ii}$，恒等于所有特征值之和 $\sum_i \lambda_i$ |
-| $\det(\mathbf{A})$ | 矩阵的**行列式（Determinant）** | 矩阵线性变换后的**体积缩放倍数**（$=0$ 表示被压扁降维、矩阵不可逆！） |
-| $O(n^2)$ | 算法渐近时间/空间复杂度 | 当问题规模 $n$ 放大 10 倍，计算量大致放大 $10^2 = 100$ 倍 |
-| $SO(3)$ / $S^3$ | 三维旋转群 / 四维单位球面（单位四元数） | 分别用 $3\times 3$ 旋转矩阵或 4 个数描述刚体在 3D 空间中的朝向 |
+### GPU 和并行计算
 
-### 卡片 5：怎么高效地阅读后面的数学推导？
-1. **永远先抓维度（Shape Check）**：看到任何一行矩阵乘积（如 $\mathbf{J}\mathbf{M}^{-1}\mathbf{J}^\top$），先在心里标维度：若 $\mathbf{J}$ 是 $m\times n$、$\mathbf{M}^{-1}$ 是 $n\times n$，那乘出来一定是 $m\times m$ 的方阵！维度对上了，公式就已经懂了一半。
-2. **用 $n=1$ 或 $2\times 2$ 退化法检验**：任何高维矩阵公式，把矩阵想象成普通数字 $a$、转置忽略、逆矩阵写成 $1/a$，看它退化成标量后是不是一眼就能看懂（例如 Schur 补 $D - C A^{-1} B$ 在 $1\times 1$ 下就是高中二元一次方程消元！）。
-3. **亲手算完每章的“手算小例子”**：我们在每一章核心推导旁都配了可以直接拿纸笔 1 分钟验算的 $2\times 2$ / $3\times 3$ 数值小例子，亲手算一遍胜过空看十遍证明！
+| 词 | 第一次遇到时抓住什么 | 详见 |
+|---|---|---|
+| Kernel，grid，block，warp，SM | 内核启动一个线程网格，网格分块，块内线程组成线程束。流式多处理器执行这些线程块 | [0.3](00-primer/03-from-equations-to-gpu.md)、[1.4](01-foundations/04-gpu-architecture-and-roofline.md) |
+| Gather，scatter，atomic，reduction | 从多处读取、向多处写入、原子更新、把许多输入合成少数结果 | [0.3](00-primer/03-from-equations-to-gpu.md) |
+| Stream，CUDA Graph | 流给命令规定次序，执行图记录工作和依赖，适合重复提交 | [1.4](01-foundations/04-gpu-architecture-and-roofline.md) |
+| Roofline，LPT | 前者用算术强度估算性能上界，后者优先调度预计耗时长的任务 | [1.4](01-foundations/04-gpu-architecture-and-roofline.md)、[5.2](05-domain-c-gpu-rl-physics/02-innovation-wc-mimic.md) |
+| COO，CSR，BSR，SpMV，RCM | 坐标、压缩行和压缩块行存储，稀疏矩阵乘向量，以及以减小带宽为目标的图重排 | [1.6](01-foundations/06-sparse-matrices-and-gpu-data-structures.md) |
+| FP64，FP32，FP16，BF16 | 存储位数、有效精度和指数范围不同，选取时还要看误差放大和累加精度 | [1.8](01-foundations/08-floating-point-and-numerical-stability.md) |
 
----
-
-## 3. 全书核心专有名词与缩写速查表（按首字母 / 模块分类）
-
-### A. 数学与数值优化类
-| 缩写/术语 | 英文全称 | 通俗含义 | 精讲文档 |
-| :--- | :--- | :--- | :--- |
-| **AA($m$)** | Anderson Acceleration | 用最近 $m$ 步历史残差做最小二乘线性组合，把慢速一阶迭代提速成拟牛顿法 | [2.4 节](02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md) |
-| **Chebyshev 平滑** | Chebyshev Polynomial Smoother | 无需串行依赖、100% GPU 并行的高频误差最优多项式消除器 | [2.2 节](02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) |
-| **Cholesky ($\mathbf{L}\mathbf{L}^\top$)** | Cholesky Factorization | 把 SPD 矩阵拆成“下三角 $\times$ 上三角”，求解只需 $O(n^2)$ 前代/回代 | [1.1 节](01-foundations/01-linear-algebra-and-conditioning.md) |
-| **Deflation（谱消元）** | Spectral Deflation | 提前把最拖后腿的几个极小特征值模态投影清零，压缩有效条件数 | [2.1 节](02-core-solvers/01-pcg-lanczos-and-deflation.md) |
-| **EW / CA-EW** | (Contact-Aware) Eisenstat-Walker | 根据外层牛顿进度和接触拓扑变化动态调整内层线性求解容差，拒绝前期过度求解 | [1.2 节](01-foundations/02-optimization-and-kkt-theory.md), [3.2 节](03-domain-a-deformable-ipc/02-innovation-ritz-cheb-ipc.md) |
-| **KKT 条件** | Karush-Kuhn-Tucker Conditions | 带等式和不等式约束的优化问题最优解必须满足的四条充要规律 | [1.2 节](01-foundations/02-optimization-and-kkt-theory.md) |
-| **Lanczos** | Lanczos Tridiagonalization | 利用 PCG 每步已经算出的标量 $(\alpha_k, \beta_k)$ 零成本构造三对角阵 $\mathbf{T}_m$ 估算特征值 | [2.1 节](02-core-solvers/01-pcg-lanczos-and-deflation.md) |
-| **MAS / V-Cycle** | Multilevel Additive Schwarz / V-Cycle | 把大网格切成小块并行求解（细层）+ 打包成粗网格全局求解（粗层）的多级预条件器 | [2.2 节](02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) |
-| **MP-IR / P-BIR** | Mixed-Precision / Proximal Bilateral Iterative Refinement | 复用便宜的 FP32 分解，靠极少数高精度残差修正把误差压低 1–2 个数量级 | [2.4 节](02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md), [6.4 节](06-research-reports/04-phase3-live-engine-33-dataset-sota.md) |
-| **PCG** | Preconditioned Conjugate Gradient | 求解大型稀疏 SPD 线性方程组 $\mathbf{A}\mathbf{x}=\mathbf{b}$ 的标准王者迭代法 | [2.1 节](02-core-solvers/01-pcg-lanczos-and-deflation.md) |
-| **Ruiz 平衡** | Ruiz Matrix Equilibration | 给矩阵行列乘以对角缩放因子，把悬殊 $10^6$ 倍的数值拉齐到 $O(1)$ 附近 | [2.4 节](02-core-solvers/04-anderson-ruiz-and-mixed-precision-ir.md), [4.2 节](04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md) |
-| **Schur 补** | Schur Complement | 线性代数里的“精确打包消元术”，可把 252 维闭环问题无损降到 24 维接触问题 | [1.1 节](01-foundations/01-linear-algebra-and-conditioning.md), [4.2 节](04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md) |
-| **SPD / $\kappa(\mathbf{A})$** | Symmetric Positive Definite / Condition Number | 对称正定矩阵；条件数 $\lambda_{\max}/\lambda_{\min}$ 衡量方程有多“病态/难解” | [1.1 节](01-foundations/01-linear-algebra-and-conditioning.md) |
-
-### B. 物理仿真、碰撞与机器人控制类
-| 缩写/术语 | 英文全称 | 通俗含义 | 精讲文档 |
-| :--- | :--- | :--- | :--- |
-| **AABB / LBVH** | Axis-Aligned Bounding Box / Linear BVH | 给每个物体套轴对齐长方体盒子，在 GPU 上按 Morton 码排序建树快速粗筛碰撞 | [1.7 节](01-foundations/07-collision-detection-bvh-and-ccd.md) |
-| **ABD** | Affine Body Dynamics | 用 12 个仿射自由度（平移+线性矩阵）模拟极硬刚体，可无缝融入 IPC 框架 | [3.1 节](03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) |
-| **CCD / ACCD** | (Additive) Continuous Collision Detection | 连续碰撞检测：沿整段位移轨迹找最早撞击时刻 $t_{\text{TOI}}$，杜绝高速薄布穿模 | [1.7 节](01-foundations/07-collision-detection-bvh-and-ccd.md), [3.1 节](03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) |
-| **De Saxcé 双势** | De Saxcé Bipotential | 给接触法向速度加一项 $+\mu\|\mathbf{v}_t\|_2$，精准消除凸化摩擦导致的“贴地滑行自动起飞”假象 | [2.3 节](02-core-solvers/03-contact-ncp-coulomb-and-admm.md) |
-| **Delassus 矩阵 $\mathbf{D}$** | Delassus Operator ($\mathbf{J}\mathbf{M}^{-1}\mathbf{J}^\top$) | 约束空间里的“有效逆质量矩阵”：某接触点推 1 单位冲量，会引起所有接触点多少速度变化 | [2.3 节](02-core-solvers/03-contact-ncp-coulomb-and-admm.md) |
-| **FEM** | Finite Element Method（有限元法） | 把连续软体切成四面体/三角形网格，逐单元算变形梯度 $\mathbf{F}$ 与弹性势能 | [1.3 节](01-foundations/03-computational-mechanics-basics.md) |
-| **IPC** | Incremental Potential Contact | 用对数屏障势能 $b(d)$ + CCD 线搜索保证物理仿真**绝对零穿透**的现代范式 | [3.1 节](03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) |
-| **NCP / PADMM** | Nonlinear Complementarity Problem / Proximal ADMM | 非线性互补问题（精确库仑摩擦接触的数学形式）及其抗奇异交替方向求解器 | [2.3 节](02-core-solvers/03-contact-ncp-coulomb-and-admm.md) |
-| **PD 控制 / Decimation** | Proportional-Derivative Control / Substep Ratio | 弹簧-阻尼关节控制器 $\tau = K_p(q^*-q) - K_d\dot{q}$；RL 每发 1 次动作、物理连走 $D$ 个子步 | [1.9 节](01-foundations/09-rl-ppo-and-pd-control-basics.md) |
-| **PPO / GAE** | Proximal Policy Optimization / Generalized Advantage Est. | 机器人训练最主流的强化学习算法：限制单步策略更新幅度防止训练崩溃 | [1.9 节](01-foundations/09-rl-ppo-and-pd-control-basics.md) |
-| **最大坐标 vs 约简坐标** | Maximal vs Reduced Coordinates | 每个刚体独立给 6 自由度+关节约束（擅长闭环）vs 只存关节角（擅长树状 RL） | [1.3 节](01-foundations/03-computational-mechanics-basics.md), [1.5 节](01-foundations/05-3d-rotations-rigid-body-and-jacobians.md) |
-
-### C. GPU 架构与高性能数据结构类
-| 缩写/术语 | 英文全称 | 通俗含义 | 精讲文档 |
-| :--- | :--- | :--- | :--- |
-| **CSR / BSR / SpMV** | Compressed Sparse Row / Block Sparse Row / Sparse Mat-Vec | 只存非零元素的压缩矩阵格式，及 GPU 上最核心的稀疏矩阵乘向量操作 | [1.6 节](01-foundations/06-sparse-matrices-and-gpu-data-structures.md) |
-| **CUDA Graph** | CUDA Execution Graph | 把几百个小 GPU 内核录成一张静态图，CPU 只需发 1 次指令，消除微秒级发射墙 | [1.4 节](01-foundations/04-gpu-architecture-and-roofline.md) |
-| **FP64 / FP32 / BF16** | Double / Single / Brain Float 16 | 64/32/16 位 IEEE 浮点数：精度、显存带宽占用与消费级 GPU 算力差异悬殊 | [1.8 节](01-foundations/08-floating-point-and-numerical-stability.md) |
-| **LPT / 尾波效应** | Longest Processing Time First / Tail-Wave Effect | 把最重的物理世界排最前、轻世界最后填缝，避免收尾时 90% 的 GPU 核心干等少数慢世界 | [1.4 节](01-foundations/04-gpu-architecture-and-roofline.md), [5.2 节](05-domain-c-gpu-rl-physics/02-innovation-wc-mimic.md) |
-| **RCM 重排** | Reverse Cuthill-McKee | 重新给网格/约束节点编号，把非零元紧压到主对角线附近，防止稀疏 Cholesky 填满内存 | [1.6 节](01-foundations/06-sparse-matrices-and-gpu-data-structures.md) |
-| **Roofline 模型** | Roofline Performance Model | 用“算术强度 FLOP/Byte”一眼判断程序是被算力卡死还是被显存带宽卡死 | [1.4 节](01-foundations/04-gpu-architecture-and-roofline.md) |
-| **SM / Warp / CTA** | Streaming Multiprocessor / 32-Thread Lockstep Unit / Thread Block | GPU 三级硬件并行架构：32 个线程打包成 1 个 Warp 同步走同一条指令 | [1.4 节](01-foundations/04-gpu-architecture-and-roofline.md), [1.6 节](01-foundations/06-sparse-matrices-and-gpu-data-structures.md) |
-
----
-
-> **准备好了吗？现在从地基第一篇正式启程**：[1.1 线性代数与数值病态分析](01-foundations/01-linear-algebra-and-conditioning.md)
+[开始 0.1](00-primer/01-from-motion-to-derivatives.md) · [直接进入 1.1](01-foundations/01-linear-algebra-and-conditioning.md) · [返回目录](README.md)

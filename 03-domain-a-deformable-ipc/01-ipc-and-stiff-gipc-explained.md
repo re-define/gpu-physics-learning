@@ -1,124 +1,161 @@
-# 3.1 IPC 与 Stiff-GIPC 核心算法与完整数学推导
+# 3.1 从增量势接触到 StiffGIPC
 
-> **前置要求**：已掌握 [1.2 牛顿法](../01-foundations/02-optimization-and-kkt-theory.md)、[1.3 隐式欧拉变分等价与 FEM](../01-foundations/03-computational-mechanics-basics.md)、[1.6 稀疏矩阵与 BSR](../01-foundations/06-sparse-matrices-and-gpu-data-structures.md)、[1.7 碰撞检测与 CCD](../01-foundations/07-collision-detection-bvh-and-ccd.md)、[2.1 PCG](../02-core-solvers/01-pcg-lanczos-and-deflation.md) 与 [2.2 Schwarz 预条件](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md)。
-> **💡 零基础一句话直觉**：IPC 把物体之间加上一层“越贴近斥力越趋近无穷大”的光滑空气垫（对数屏障），再配上“沿轨迹严查不许瞬移穿墙”的雷达（CCD），从而在数学上绝对杜绝穿模；而 `Stiff-GIPC` 把极硬刚体、布料、软体全部统一到同一套 GPU 矩阵求解框架里。
-> **阅读目标**：透彻理解现代无穿透接触仿真的基石 **IPC（Li et al., SIGGRAPH 2020）** 以及 GPU 高刚度刚柔耦合标杆 **Stiff-GIPC（Huang et al., SIGGRAPH 2025）** 的全部核心方程与证明，包括对数屏障的 $C^2$ 连续性验证、ABD 仿射体动力学、CE-MAS、**三次应变限制的 6 个解析特征值与天然全局凸性完整推导**，以及对称 SRBK SpMV。
+一块布搭在运动的硬物上。布的一个三角形有 9 个位置分量，硬物可以只用 12 个参数，但它们的表面可能产生上千个接触对。**每一对贡献什么力和矩阵块？这些贡献能否并行写入？求出方向后又能沿它走多远？**
 
----
+先读 [1.3 增量势](../01-foundations/03-computational-mechanics-basics.md)、[1.7 连续碰撞检测](../01-foundations/07-collision-detection-bvh-and-ccd.md) 和 [2.2 多级预处理](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md)。本节从无摩擦、零厚度的模型出发。完整的摩擦、厚度和退化图元处理可查 [IPC](https://ipc-sim.github.io/) 与 [C-IPC](https://ipc-sim.github.io/C-IPC/)。
 
-## 1. IPC（增量势接触）为什么能“绝对不穿模”？
+## 1. 把接触加进一个物理步
 
-传统接触求解器（罚函数法、冲量法）在高速度碰撞或极端挤压下，常常出现一个物体直接“穿进”另一个物体的网格内部。**IPC（Incremental Potential Contact）** 通过两大核心机制在数学上**严格证明 100% 无穿透、无翻转**：
+记 $x$ 为当前待求位置， $\hat x$ 为无内力预测， $h$ 为步长。把接触能和弹性能都放在乘 $h^2$ 的一项里，得到
 
-### 1.1 紧支 $C^2$ 对数屏障势（Log Barrier Potential）的导数推导
-设第 $k$ 对接触图元（点-三角形或边-边）之间的无符号欧氏距离为 $d_k(\mathbf{x}) > 0$，预设接触激活阈值（安全气垫厚度）为 $\hat{d} > 0$。IPC 定义分段屏障函数：
+$$
+E(x)=\tfrac12(x-\hat x)^TM(x-\hat x)
++h^2\left[\Psi_{\rm el}(x)+\kappa\sum_{a\in\mathcal C} b(d_a(x))\right].
+$$
 
-$$b(d) = \begin{cases}
--(d - \hat{d})^2 \ln\left(\dfrac{d}{\hat{d}}\right), & 0 < d < \hat{d} \\
-0, & d \ge \hat{d}
-\end{cases}$$
+这里 $\mathcal C$ 表示需要考虑的非相邻图元对， $d_a$ 是距离。若 $d$ 以米计，下面的 $b$ 量纲是平方米， $\kappa$ 需把它换成能量。对比其他实现时先看它采用距离还是**平方距离**，以及权重中是否已经吸收 $h^2$。
 
-我们来**逐行求一阶导数和二阶导数**，验证其为何同时具备三大神级性质：
+### 1.1 标量屏障与空间曲率
 
-1. **一阶导数（接触排斥力大小）**：
-   $$b'(d) = -2(d - \hat{d})\ln\left(\frac{d}{\hat{d}}\right) - (d - \hat{d})^2 \cdot \frac{1}{d} = -(d - \hat{d})\left[2\ln\left(\frac{d}{\hat{d}}\right) + \frac{d - \hat{d}}{d}\right]$$
-   - 当 $d \to \hat{d}^-$：$d - \hat{d} \to 0$，故 $b'(\hat{d}^-) = 0$（接触力在临界边界光滑归零，无跳跃！）；
-   - 当 $0 < d < \hat{d}$：$d - \hat{d} < 0$ 且 $\ln(d/\hat{d}) < 0$，括号内两项均为负，前面再乘 $-(d-\hat{d}) > 0$，故 **$b'(d) < 0$**（排斥力 $-b'(d) > 0$ 严格把两物体推开！）；
-   - 当 $d \to 0^+$：$b(d) \to +\infty$ 且 $-b'(d) \to +\infty$（无限高能量势垒，任何有限能量都不可能越过 $d=0$ 发生穿透！）。
+令 $D\gt 0$ 为激活距离。只在 $d\gt 0$ 的可行域内定义
 
-2. **二阶导数（接触刚度）**：对 $b'(d)$ 再求导：
-   $$\begin{aligned}
-   b''(d) &= -\left[2\ln\left(\frac{d}{\hat{d}}\right) + 1 - \frac{\hat{d}}{d}\right] - (d - \hat{d})\left[\frac{2}{d} + \frac{\hat{d}}{d^2}\right] \\
-   &= -2\ln\left(\frac{d}{\hat{d}}\right) - 3 + \frac{2\hat{d}}{d} + \frac{\hat{d}^2}{d^2} - \frac{\hat{d}}{d} \dots \text{整理合并同次项：} \\
-   &= -2\ln\left(\frac{d}{\hat{d}}\right) + \frac{(\hat{d} - d)(3d + \hat{d})}{d^2}
-   \end{aligned}$$
-   **检验边界 $d \to \hat{d}^-$**：$\ln(1) = 0$ 且 $\hat{d} - d = 0 \implies b''(\hat{d}^-) = 0$！
-   这证明了 $b(d)$ 在整个 $(0, +\infty)$ 上**二阶连续可微（$C^2$）**且在 $(0, \hat{d})$ 上**严格凸（$b''(d) > 0$）**！
+```math
+b(d)=
+\begin{cases}
+-(d-D)^2\ln(d/D),&0<d<D,\\[2pt]
+0,&d\ge D .
+\end{cases}
+```
 
-### 1.2 连续碰撞检测（CCD）过滤线搜索：为何绝不会“一步跨过势垒”？
-仅有无限高势垒还不够——在离散牛顿更新 $\mathbf{x} \leftarrow \mathbf{x} + \alpha \mathbf{d}$ 中，如果步长 $\alpha$ 太大，节点可能从墙的左边一瞬间“瞬移”到墙的右边，跨过 $d=0$ 的奇点！
+在激活区用乘积法则求导，
 
-**IPC 的严格无穿透闭环**：
-1. 给定当前无穿透构型 $\mathbf{x}_k$ 与牛顿搜索方向 $\mathbf{d}_k$，对所有可能相交的点-面、边-边对运行 **连续碰撞检测（CCD）**，求最小首次碰撞时刻（Time of Impact, TOI）$t_{\text{TOI}} \in (0, 1]$，截断最大允许步长 $\alpha_{\max} = 0.8 \cdot t_{\text{TOI}}$；
-2. 从 $\alpha = \alpha_{\max}$ 开始做 Armijo 回溯线搜索，直到增量势 $E(\mathbf{x}_k + \alpha \mathbf{d}_k) < E(\mathbf{x}_k)$。
+```math
+\begin{aligned}
+b'(d)&=-2(d-D)\ln(d/D)-\frac{(d-D)^2}{d},\\[2pt]
+b''(d)&=-2\ln(d/D)-\frac{4(d-D)}{d}+\frac{(d-D)^2}{d^2}\\[2pt]
+&=-2\ln(d/D)+\frac{(D-d)(3d+D)}{d^2}.
+\end{aligned}
+```
 
-**归纳证明**：初始构型无穿透 $\xrightarrow{\alpha \le 0.8\,t_{\text{TOI}}}$ 整条线段轨迹 $\mathbf{x}_k + t\mathbf{d}_k$ ($t\in[0,\alpha]$) 严格无穿透 $\xrightarrow{\text{能量单调降}}$ 能量有界 $\implies$ 距离永远严格大于 0！
+因此 $b'\lt 0$、 $b''\gt 0$。当 $d\to D^-$，函数值和前两阶导数都趋于 0，可与右支二阶连续拼接。当 $d\to0^+$， $b\to+\infty$。沿增大距离方向的排斥力由 $-\kappa b'(d)\nabla_x d$ 给出。
 
----
+但 Newton 法的未知量是位置。在距离二阶可微的区域，
 
-## 2. 仿射体动力学（ABD）：如何把刚体无缝融进 IPC？
+```math
+\nabla_x^2 b(d(x))=b''(d)\nabla d\,\nabla d^T+b'(d)\nabla^2d .
+```
 
-模拟齿轮、积木等极刚性物体时，如果用 FEM 网格需要给它设 $E = 10^{10}\text{ Pa}$ 的杨氏模量（条件数灾难！）；如果用传统 $SE(3)$ 刚体旋转，轨迹是弯曲的，非线性 CCD 极其昂贵。
+**反例。** 固定一个点，另一个点的相对位置为 $r$，令 $d=\Vert r\Vert_2$、 $n=r/d$。由 $\partial n/\partial r=(I-nn^T)/d$ 得
 
-**ABD（Affine Body Dynamics, Lan et al. 2022）的绝妙妥协**：
-将第 $j$ 个刚体的所有顶点运动约束为一个**12 自由度线性仿射变换** $\mathbf{q}_j = [\mathbf{p}_j^\top,\; \mathbf{a}_{j1}^\top,\; \mathbf{a}_{j2}^\top,\; \mathbf{a}_{j3}^\top]^\top \in \mathbb{R}^{12}$（3 平移 + $3\times 3$ 仿射矩阵 $\mathbf{A}_j$）：
+$$
+H=b''(d)nn^T+\frac{b'(d)}{d}(I-nn^T).
+$$
 
-$$\mathbf{x}_i(\mathbf{q}_j) = \mathbf{A}_j \bar{\mathbf{x}}_i + \mathbf{p}_j = \underbrace{\begin{bmatrix} \mathbf{I}_3 & \bar{x}_{i,1}\mathbf{I}_3 & \bar{x}_{i,2}\mathbf{I}_3 & \bar{x}_{i,3}\mathbf{I}_3 \end{bmatrix}}_{\text{恒定雅可比 } \mathbf{J}_{ij} \in \mathbb{R}^{3\times 12}} \mathbf{q}_j$$
+径向特征值为正，两个切向特征值均为负。若 $D=1,d=1/2$，则 $b'=-\ln2-1/2$，切向曲率为 $-2\ln2-1$。因此直接把接触 Hessian 交给 PCG 有风险。常用办法是在构造搜索矩阵时对局部曲率做半正定投影，再与质量项等组装，并检查整体正定性。评估原势能和原梯度时仍使用原模型。最近点从面内切到边界时还要检查距离公式的分支。
 
-同时施加**正交弹性势**迫使 $\mathbf{A}_j$ 近似保持刚体旋转矩阵（$\mathbf{A}_j^\top \mathbf{A}_j = \mathbf{I}_3$）：
+### 1.2 为什么还要 CCD
 
-$$\Psi_r(\mathbf{A}_j) = \kappa V_j \left\|\mathbf{A}_j^\top \mathbf{A}_j - \mathbf{I}_3\right\|_F^2$$
+沿一条直线让点从 $+1$ 走到 $-1$，障碍放在 0。两端距离都是 1，中途却碰到了障碍。只比较终点能量看不到这次穿越。
 
-**巨大红利**：因为 $\mathbf{x}_i(\mathbf{q}_j)$ 是 $\mathbf{q}_j$ 的**纯线性函数**，刚体表面所有顶点在牛顿步内都走直线！这意味着可以直接复用与 FEM 柔体完全相同的线性 CCD 与 IPC 屏障，将柔体（$\mathbf{x}_s$）与刚体（$\mathbf{q}$）写进同一个统一增量势 $E(\mathbf{q}, \mathbf{x}_s)$ 中耦合求解！
+从可行位置 $x_j$ 出发，取下降方向 $p$，令 $x(t)=x_j+tp$， $0\le t\le1$。
 
----
+1. 用**扫过整个线段**的包围盒筛选候选对，不能只检查当前已激活的对。对候选做 CCD，求保守的首次触碰时间下界 $\tau$。若已证实全程安全，允许尝试整步。否则取 $\alpha_{\max}=\sigma\tau$，其中 $0\lt \sigma\lt 1$。
+2. 若材料要求 $\det F\gt 0$，还要限制到第一个可能翻转的时刻之前。几何不穿透与单元不翻转需要分别检查。
+3. 从允许的步长向下回溯，直至满足 Armijo 条件 $E(x_j+\alpha p)\le E(x_j)+c\alpha\nabla E(x_j)^Tp$， $0\lt c\lt 1$。若步长退化为零，需处理退化几何或更换方向。
 
-## 3. Stiff-GIPC（SIGGRAPH 2025）三大核心创新推导
+只要初始可行、候选完整、检测保守且数值实现维持裕量，接受的每一段都留在可行域内。逐段归纳就得到迭代路径的可行性。能量下降是另一项检查。
 
-### 创新一：连通性增强 GPU 多级加性 Schwarz（CE-MAS）
-- **原 GPU-MAS 痛点**：用空间 Morton 码分组（子域大小 $N=32$）忽视网格拓扑连通性，容易把相邻但互不相连的多层布料/复杂触手塞进同一个子域，导致聚合粗化失败且 $96\times 96$ 稠密块求逆极贵。
-- **CE-MAS 解法**：
-  1. 离线用 **METIS 图划分** 按拓扑连通性将网格划分为 $M = \lceil V / (N - N_o) \rceil$ 个高连通子域，并引入对齐映射表 `map / remap`（空槽填 `-1`），使子域尺寸安全缩半至 **$N = 16$**（$48\times 48$ 块求逆计算量按 $O(N^3)$ 骤降 **8×**！）；
-  2. 每步在 GPU 上用单个 `uint32` 位掩码编码同子域内网格边与**动态 IPC 接触边**，通过 Shared Memory 迭代位运算（`visited ^= conMask; __ffs(todo)`）极速求连通分量生成粗层映射；
-  3. 组装粗层矩阵 $\mathbf{A}_{(l)} = \mathbf{C}_{(l)}\mathbf{A}\mathbf{C}_{(l)}^\top$ 时，因同子域节点几乎全归属同一超节点，先在寄存器用 **Warp Reduction** 合并整个子域，再极少次 `atomicAdd` 写回粗层，预计算提速高达 **7.17×**。
+## 2. 仿射体把许多表面点连接到同一组未知量
 
-### 创新二：具备解析特征系统的 $C^2$ 连续三次应变限制（完整凸性证明！）
-模拟布料时，降低膜刚度避免“膜锁定”会导致布料过度拉长。前作 C-IPC 使用对数屏障应变限制，但缺乏解析特征系统（每单元必须跑昂贵数值 SVD）且必须做 GPU 敌意的回溯线搜索过滤。
+[Affine Body Dynamics](https://research.adobe.com/publication/affine-body-dynamics-fast-stable-and-intersection-free-simulation-of-stiff-materials/) 用平移 $p$ 和三阶矩阵 $A$ 描述近刚性物体。按列排列 $A=[a_1,a_2,a_3]$，令 $q=(p^T,a_1^T,a_2^T,a_3^T)^T$。给定静止点 $\bar x_i$，
 
-Stiff-GIPC 基于各向异性第五不变量 $I_5(\mathbf{F}, \mathbf{n}) = \mathbf{n}^\top \mathbf{F}^\top \mathbf{F}\mathbf{n} = \|\mathbf{F}\mathbf{n}\|_2^2$（即沿经/纬方向 $\mathbf{n}$ 的拉伸比平方），提出**截断三次应变限制能**：
+```math
+x_i=p+A\bar x_i=J_iq,\qquad
+J_i=[I_3\;\;\bar x_{i1}I_3\;\;\bar x_{i2}I_3\;\;\bar x_{i3}I_3]\in\mathbb R^{3\times12}.
+```
 
-$$\Psi_{\text{SL}}^*(\mathbf{F}) = \lambda' a_t \, S(I_5) \left(\sqrt{I_5} - 1\right)^3, \qquad S(I_5) = \begin{cases} 1, & I_5 > 1 \text{（拉伸）} \\ 0, & I_5 \le 1 \text{（压缩）} \end{cases}$$
+$q(t)$ 线性变化时，所有点也走直线，可以用同一套线性 CCD。惩罚能 $\kappa_r V\Vert A^TA-I\Vert_F^2$ 抑制伸缩和剪切。有限惩罚下仍可发生形变，且反射也使此项为零。保持正定向还须排除 $\det A\le0$。
 
-**下面我们逐行求导并证明其 6 个特征值严格为正（天然全局凸，零 SVD！）**：
+用链式法则把节点梯度 $g_i$ 和节点对 Hessian 块 $C_{ij}$ 传回仿射坐标，
 
-令 $s = \sqrt{I_5} > 1$（即 $I_5 = s^2,\; \frac{ds}{dI_5} = \frac{1}{2s}$），省略正常数因子 $\lambda' a_t$，记 $\psi(I_5) = (s - 1)^3$：
+```math
+g_q=\sum_i J_i^Tg_i,\qquad H_{qr}=\sum_{i\in q,\,j\in r}J_i^TC_{ij}J_j .
+```
 
-1. **求一阶导数 $\frac{\partial \psi}{\partial I_5}$**：
-   $$\frac{\partial \psi}{\partial I_5} = 3(s - 1)^2 \cdot \frac{1}{2s} = \frac{3(s - 1)^2}{2s}$$
-   *(检验 $s \to 1^+$：$\psi'(1^+) = 0$！)*
+这里 $i\in q$ 表示点归属该物体。因为 $J_i$ 恒定，没有二阶坐标变换项。仿射体之间的块是 $12\times12$，仿射体与一个自由节点之间是 $12\times3$。自由度减少的同时，大量接触线程会写向少数相同的块。
 
-2. **求二阶导数 $\frac{\partial^2 \psi}{\partial I_5^2}$**：
-   $$\begin{aligned}
-   \frac{\partial^2 \psi}{\partial I_5^2} &= \frac{d}{ds}\left(\frac{3(s-1)^2}{2s}\right) \cdot \frac{1}{2s} \\
-   &= \frac{3}{2} \cdot \frac{2(s-1)s - (s-1)^2}{s^2} \cdot \frac{1}{2s} \\
-   &= \frac{3(s - 1)(s + 1)}{4 s^3} = \frac{3(I_5 - 1)}{4 I_5^{3/2}}
-   \end{aligned}$$
-   *(检验 $s \to 1^+$：$\psi''(1^+) = 0$！**严格 $C^2$ 连续！**)*
+## 3. 布料的三次应变限制为何能直接求曲率
 
-3. **代入 $I_5$ 类各向异性势能的解析特征值通式**（Smith et al. 2019 / Kim 2020）：
-   对 $3\times 2$ 膜变形梯度 $\mathbf{F}$（共 6 个自由度），单方向 $\mathbf{n}_*$ 贡献 3 个非零特征值：
-   - 沿拉伸主方向的特征值 $e_1 = 4 I_5 \frac{\partial^2 \psi}{\partial I_5^2} + 2 \frac{\partial \psi}{\partial I_5}$：
-     $$e_1 = 4 s^2 \cdot \frac{3(s-1)(s+1)}{4s^3} + 2 \cdot \frac{3(s-1)^2}{2s} = \frac{3(s-1)\big[(s+1) + (s-1)\big]}{s} = \frac{3(s-1)\cdot 2s}{s} = \mathbf{6(\sqrt{I_5} - 1) > 0}$$
-   - 垂直于拉伸主方向的两个重根特征值 $e_{2,3} = 2 \frac{\partial \psi}{\partial I_5}$：
-     $$e_{2,3} = \mathbf{\frac{3(\sqrt{I_5} - 1)^2}{\sqrt{I_5}} > 0}$$
+以下按 [StiffGIPC 第 5 节](https://arxiv.org/html/2411.06224v4#S5) 的一个纤维方向推导。膜的变形梯度是 $F\in\mathbb R^{3\times2}$。单位材料方向 $n\in\mathbb R^2$ 变为 $y=Fn$。令 $s=\Vert y\Vert_2$、 $I_5=s^2$，忽略面积和正权重，能量为 $\psi=(\max(s-1,0))^3$。它只惩罚拉长，不能强制伸长率严格小于某一阈值。
 
-**辉煌的数学推论**：
-由于经纬方向 $\mathbf{n}_u \perp \mathbf{n}_v$，全部 6 个特征值在拉伸态（$I_5 > 1$）下**恒严格大于 0**，在压缩态（$I_5 \le 1$）下恒为 0！因此 $\Psi_{\text{SL}}$ **天然全局凸，Hessian 处处严格半正定（PSD），根本不需要做任何特征分解或 PSD 截断**，直接按闭式向量外积写出 Hessian：
+在 $s\gt 1$ 时，由 $\mathrm ds/\mathrm d I_5=1/(2s)$ 得
 
-$$\mathbf{H}_{\text{SL},*} = 3S(I_5)\left(1 - \frac{1}{\sqrt{I_5}}\right)\left(\sqrt{I_5} - 1\right)(\mathbf{n}_*\mathbf{n}_*^\top \otimes \mathbf{I}_3) + \frac{3S(I_5)(I_5 - 1)}{I_5^{3/2}}\,\mathbf{f}_*\mathbf{f}_*^\top$$
+$$
+\psi'=\frac{3(s-1)^2}{2s},\qquad
+\psi''=\frac{1}{2s}\frac{\mathrm d}{\mathrm ds}
+\left[\tfrac32(s-2+1/s)\right]=\frac{3(s^2-1)}{4s^3}.
+$$
 
-### 创新三：两层哈希规约组装与对称 SRBK SpMV
-- **两层规约**：在 ABD-ABD 接触组装中，先按节点对 64-bit 哈希 `(r<<32)|c` 合并共享同一节点对的所有 $3\times 3$ 接触块，**仅执行一次** $\mathbf{J}_r^\top \tilde{\mathbf{C}}\mathbf{J}_c$ 投影到 $12\times 12$ 仿射块，再拆成 16 个 $3\times 3$ 块统一走第二层哈希规约，避开海量冗余矩阵乘与原子写冲突（较单层规约提速 ~5×）。
-- **对称 SRBK SpMV**：全局矩阵仅存储**上三角 + 对角**的有序 $3\times 3$ 块。一次读取块 $\mathbf{H}_{bj}$ 到寄存器后，既按行用 Warp 分段规约累加 $\mathbf{H}_{bj}\mathbf{v}_j \to \mathbf{y}_b$，又在寄存器内直接复算转置乘 $\mathbf{H}_{bj}^\top \mathbf{v}_b \to \mathbf{y}_j$！**显存读取量直接砍半**，比通用 cuSparse BSR 快 **1.85×–2.0×**！
+撇号表示对 $I_5$ 求导。按列展开 $f=\operatorname{vec}F$，令 $`B=[n_1 I_3\;\;n_2 I_3]`$，则 $Bf=y$、 $BB^T=I_3$。所以
 
----
+$$
+\nabla_f I_5=2B^Ty,\quad \nabla_f^2 I_5=2B^TB,\quad
+H_f=2\psi'B^TB+4\psi''(B^Ty)(B^Ty)^T.
+$$
 
-## 4. Stiff-GIPC 尚未解决的四大痛点（引出我们的原创 SOTA）
+将六维空间分解，便能逐项读出特征值。
 
-尽管 Stiff-GIPC 极其出色，但通过源码审计与极限刚度测试，我们发现了四个尚未攻克的瓶颈：
-1. **PCG 每步 2 次阻塞主机同步**（回传 `p^T A p` 与 `r^T z`），在中等规模网格上白白吃掉超过 50% 墙钟耗时；
-2. **非重叠 MAS 在 $10^5\text{–}10^6$ 异质刚度与跨簇接触下失速**（残差停滞在 $10^{-1}\text{–}10^0$）；
-3. **跨牛顿步永远冷启动且固定死磕高精度容差**，无视相邻牛顿步间大量刚性模态高度相似、且前期活跃接触集剧烈变化；
-4. **未利用 FP32 L2 驻留单归约流水线 + FP64 外层精修** 的现代 GPU 微架构红利。
+| 方向 | 重数 | 特征值 |
+|---|---:|---|
+| $B^Ty$，改变纤维长度 | 1 | $2\psi'+4s^2\psi''=6(s-1)$ |
+| $B^Tz$ 且 $z^Ty=0$，改变纤维朝向 | 2 | $2\psi'=3(s-1)^2/s$ |
+| $Bv=0$，不改变这条纤维 | 3 | $0$ |
 
-这些痛点将在下一篇 [3.2 原创 SOTA：Ritz-Cheb-IPC](02-innovation-ritz-cheb-ipc.md) 中逐一攻破！
+在 $s\le1$ 直接返回零梯度、零 Hessian，可避开 $s=0$ 的除法。两侧在 1 处二阶连续。单方向贡献半正定。两个正交方向都拉伸时，两组非零方向合在一起才覆盖六维。返回顶点坐标后，整体平移仍不改变应变能。
+
+## 4. GPU 上如何完成一次 Newton 迭代
+
+[StiffGIPC 第 4、6 节](https://arxiv.org/html/2411.06224v4)把预处理、组装和矩阵乘法分开优化。下表按数据依赖重排这些步骤。
+
+| 阶段 | 适合并行的单位 | 共享数据与同步 |
+|---|---|---|
+| 局部求导 | 一个单元或接触对 | 只读位置，先写局部梯度和块 |
+| 两层归约 | 相同节点对，再按物体对 | 键排序、分段求和，避免并发覆盖 |
+| 连通性增强的多级加性 Schwarz（CE-MAS） | 一个子域或层次上的聚合块 | 汇总粗层贡献，处理空槽与跨子域边 |
+| PCG | 一个稀疏块、行或子域 | 合并共享输出，点积需全局归约 |
+| 可行步长与回溯 | 一个候选对或单元 | 对步长取最小值，对能量求和 |
+
+**先合并再投影。** 若十个接触对都贡献到同一个节点对 $(i,j)$，利用
+
+$$
+\sum_a J_i^TC_{ij}^{(a)}J_j=J_i^T\left(\sum_a C_{ij}^{(a)}\right)J_j
+$$
+
+只需做一次 $3\times3$ 到 $12\times12$ 的变换。先按节点对合并，再按所属物体对合并。两个非负 32 位节点号可组成一个 64 位键。若对称存储时交换了行列，还必须转置相应块。
+
+**按连通性分组。** 折叠的两层布在空间中很近，沿网格却可能相距很远。CE-MAS 先用 METIS 划分网格，把不等长分区放入定长子域，用映射和反向映射跳过补位。粗化可从 $A_c=R A R^T$ 理解， $R$ 把一组细节点聚到同一粗节点。若 $R$ 为求和型，则每个粗块就是相应细块之和。静态网格分区可以复用，当前接触贡献和矩阵数值仍要更新。
+
+**对称按键归约乘法（SRBK）。** 只存对角和上三角。每个 $i\lt j$ 的块读一次，产生两项
+
+$$
+y_i\mathrel{+}=H_{ij}v_j,\qquad y_j\mathrel{+}=H_{ij}^Tv_i .
+$$
+
+对角只算一次。多块会同时更新 $y_j$，需分段归约或原子累加。若有 $d$ 个对角块和 $u$ 个非对角上三角块，块数由 $d+2u$ 变为 $d+u$。这个比例只计矩阵存储，向量读取、输出冲突和归约都要另外计时。
+
+## 自测
+
+1. 当 $s=2$，一个纤维方向对应的六个特征值是什么？
+2. 若一次 Newton 试探的能量下降，起点和终点均不相交，为什么仍可能要拒绝？
+3. 十个节点对属于同一物体对，能在投影前把十个块直接相加吗？
+
+<details>
+<summary>核对答案</summary>
+
+1. $6,1.5,1.5,0,0,0$，未计面积和刚度系数。
+2. 中间路径可能相交或翻转。需要覆盖整段的可行性检查。
+3. 一般不行。不同节点的 $J_i$ 随静止位置改变，只能先合并共享左右映射的贡献，再对物体块求和。
+
+</details>
+
+[下一篇 · 3.2 如何复用相邻线性系统](02-innovation-ritz-cheb-ipc.md) · [论文与版本笔记](../06-research-reports/01-frontier-papers-survey.md) · [总目录](../README.md)

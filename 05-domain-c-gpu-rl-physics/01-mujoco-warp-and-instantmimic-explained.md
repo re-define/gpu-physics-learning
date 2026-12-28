@@ -1,104 +1,134 @@
-# 5.1 MuJoCo Warp 与 InstantMimic：强化学习物理引擎原理与系统剖析
+# 5.1 MuJoCo Warp 与 InstantMimic，怎样分析一次训练迭代
 
-> **前置要求**：已掌握 [1.2 牛顿法](../01-foundations/02-optimization-and-kkt-theory.md)、[1.3 约简坐标动力学](../01-foundations/03-computational-mechanics-basics.md)、[1.4 GPU 融合与 CUDA Graph](../01-foundations/04-gpu-architecture-and-roofline.md) 与 [1.9 强化学习 PPO 与 PD 控制基础](../01-foundations/09-rl-ppo-and-pd-control-basics.md)。
-> **💡 零基础一句话直觉**：在 RL 训练里物理引擎每秒要跑几十万帧，每一步只花几毫秒！`MuJoCo Warp` 把接触改写成光滑无约束凸优化让 35 维人形机器人中位数 3 步牛顿就收敛，而 `InstantMimic` 把原本分散的几十个 Python/PyTorch 小核全部焊死成 GPU 融合内核 + CUDA Graph，彻底扫清 CPU 启动瓶颈！
-> **阅读目标**：零基础看懂物理强化学习（PPO 动作模仿）与物理引擎如何交互；**完整推导 MuJoCo / MuJoCo Warp 独树一帜的“原始空间无约束凸优化接触求解器”**（为什么它没有对偶 Delassus 矩阵，而是直接解一个 $n_v \times n_v$ 的高斯-牛顿系统 $\mathbf{H} = \mathbf{M} + \mathbf{J}_a^\top \mathbf{D}_a \mathbf{J}_a$？）；并理解 **InstantMimic（SIGGRAPH Asia 2026）** 如何靠 GPU 原生算子融合把单技能训练压到 **1.5–4.5 秒**。
+让一个机器人模仿参考动作时，训练会反复做两件事。先用当前策略收集一段运动轨迹，再用这批数据更新策略。仿真求解器只是轨迹采集中的一个环节。想知道优化哪一步，需要同时看接触的数学模型和一次训练的完整时间线。
 
----
+先读 [1.9 PD 控制与 PPO](../01-foundations/09-rl-ppo-and-pd-control-basics.md)、[1.2 Newton 法](../01-foundations/02-optimization-and-kkt-theory.md) 和 [1.4 GPU 执行模型](../01-foundations/04-gpu-architecture-and-roofline.md)。本章用 $u_t$ 表示策略动作， $a$ 专指广义加速度，避免两者都写作 $a_t$。
 
-## 1. 强化学习（PPO）如何驱动 GPU 物理仿真？
+## 1. 数清楚四种步数
 
-在物理角色控制 / 人形机器人模仿学习（如 DeepMimic、BeyondMimic、Unitree G1 侧踢与行走）中，仿真被建模为一个**马尔可夫决策过程（MDP）**：
-- **状态/观测 $\mathbf{o}_t$**：机器人关节角、角速度、质心姿态与目标参考动作误差；
-- **策略网络 $\pi_\theta(\mathbf{a}_t \mid \mathbf{o}_t)$**：输入观测 $\mathbf{o}_t$，输出目标关节角动作 $\mathbf{a}_t \in \mathbb{R}^{29}$；
-- **控制降采样（Decimation = 4）**：策略网络通常以 **50 Hz**（每 20 ms 决策一次）输出动作 $\mathbf{a}_t$，而物理引擎为了数值稳定以 **200 Hz**（$\Delta t = 5\text{ ms}$）运行——因此**每 1 次 RL 控制步内部连续执行 4 个物理子步（Substep 0, 1, 2, 3）**，通过隐式 PD 控制器将动作转化为关节力矩 $\boldsymbol{\tau} = K_p(\mathbf{a}_t - \mathbf{q}) - K_d \dot{\mathbf{q}}$！
-  *(记住这个 `Substep 0` 控制边界——这是我们下一篇提出 `BA-WarmStart` 的关键突破口！)*
-- **近端策略优化（PPO, Schulman et al. 2017）**：同时在 GPU 上并行跑 $W = 2048$ 个环境收集轨迹，计算广义优势估计 $\hat{A}_t$，最大化裁剪代理目标：
+设同时运行 $W$ 个独立世界，每世界采集 $T$ 个控制步，每个控制步保持目标 $D$ 个物理子步，每子步时长 $h$。对应的计数分别为
 
-$$L^{\text{CLIP}}(\theta) = \mathbb{E}_t \left[ \min\Big( r_t(\theta)\hat{A}_t,\;\; \operatorname{clip}\big(r_t(\theta), 1-\epsilon, 1+\epsilon\big)\hat{A}_t \Big) \right], \qquad r_t(\theta) = \frac{\pi_\theta(\mathbf{a}_t \mid \mathbf{o}_t)}{\pi_{\theta_{\text{old}}}(\mathbf{a}_t \mid \mathbf{o}_t)}$$
+| 量 | 公式 | $W=2048,T=32,D=4,h=0.005\ \mathrm s$ |
+|---|---|---:|
+| 每世界一段轨迹的仿真时间 | $TDh$ | 0.64 秒 |
+| 全部世界的策略样本 | $WT$ | 65,536 个 |
+| 全部世界的物理子步 | $WTD$ | 262,144 个 |
+| 每个物理子步内的 Newton 迭代 | 依赖状态、容差与上限 | 不能由前三项推出 |
 
-**为什么物理系统速度就是 RL 的核心生产力？**
-在 Unitree G1 2048 并发环境下，纯仿真环境步（4 个物理子步 + 奖励/观测/重置）占总训练时间 **> 92%**！策略网络反向传播反而不到 8%。
+动作保持不变时，位姿和速度仍在改变，因此用 PD 目标控制时每个子步都要更新力矩。对一个世界，第 $n+1$ 个状态依赖第 $n$ 个状态。不同世界的同一子步通常可并行。优势估计沿时间反向递推，策略更新还会跨样本聚合。
 
----
+```text
+每个控制步 t
+    对 W 个世界并行计算策略动作，保存旧策略的对数概率和值估计
+    对 s = 0, ..., D-1 依次执行
+        更新力矩 → 运动学与碰撞 → 约束求解 → 积分
+    计算奖励与终止条件，保留重置前需要的末端状态
+    按掩码重置已结束的世界，生成下一次策略观测
+采集 T 步后
+    计算优势与回报 → 划分小批次 → 更新 PPO
+```
 
-## 2. MuJoCo / MuJoCo Warp 接触求解器的完整数学推导！
+对时间截断的轨迹，若需要自举，应使用重置前的末端观测估计价值。把新回合初始状态当作上一回合的后继状态，会改变训练目标。
 
-与 Kamino（在约束反力对偶空间解非光滑硬 NCP）截然不同，**MuJoCo（Todorov 2014）** 与 **MuJoCo Warp** 走的是**原始加速度空间（Primal Acceleration Space）上的光滑严格凸优化**路线！这一设计让它极其契合树状铰接机器人（自由度 $n_v$ 极小，如 Unitree G1 仅 $n_v = 35$）。
+## 2. 为什么可以直接求广义加速度
 
-### 2.1 高斯最小约束原理与光滑凸化接触目标
-在无任何接触和约束时，树状铰接机器人的**无约束平滑加速度（Smooth Acceleration）** $\mathbf{a}_{\text{smooth}} \in \mathbb{R}^{n_v}$ 满足：
+在一个子步中冻结当前状态。令 $v\in\mathbb R^{n_v}$ 为广义速度， $a=\dot v$。对刚体模型，取正定广义质量矩阵 $M$，用 $f_s$ 汇总不含约束反力的广义力及偏置贡献。自由加速度 $a_s$ 满足 $Ma_s=f_s$。有约束时动力学要求
 
-$$\mathbf{M}(\mathbf{q})\,\mathbf{a}_{\text{smooth}} = \mathbf{f}_{\text{smooth}} := \boldsymbol{\tau} - \mathbf{c}(\mathbf{q}, \dot{\mathbf{q}})$$
+$$
+Ma=f_s+J^Tf,\qquad J\in\mathbb R^{m\times n_v}.
+$$
 
-*(MuJoCo Warp 在每个物理子步开始时，会先用 $O(n_v)$ 树状稀疏 $LDL^\top$ 分解一次性精准解出 $\mathbf{a}_{\text{smooth}} = \mathbf{M}^{-1}\mathbf{f}_{\text{smooth}}$！)*
+这里 $f$ 是约束**力**。[4.1](../04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md) 的 $\lambda$ 是一步**冲量**，不能直接用同一数值替换。 $m$ 是约束行数，接触点可能产生多行，等式和限位也占行。
 
-现在引入 $m = \text{nefc}$ 条约束（包括金字塔摩擦接触、关节限位、等式约束），记其约束雅可比矩阵为 $\mathbf{J} \in \mathbb{R}^{m\times n_v}$、期望参考加速度为 $\mathbf{a}_{\text{ref}} \in \mathbb{R}^m$、正则权重对角阵为 $\mathbf{D} = \operatorname{diag}(d_1, \dots, d_m) \succ \mathbf{0}$。定义每条约束的**加速度残差（Constraint Residual）**：
+[MuJoCo 计算原理](https://mujoco.readthedocs.io/en/stable/computation/index.html)给出了带柔顺项的凸模型、约化原始问题和对偶问题。下面推导一个可手算的子集，含等式、单边行或金字塔摩擦锥展开后的非负系数，采用对角正则 $R=\operatorname{diag}(R_i)\succ0$。椭圆锥的切向分量相互耦合，干摩擦损失还可产生 Huber 项，不能逐行套用下面的标量公式。
 
-$$r_i(\mathbf{a}) := (\mathbf{J}\mathbf{a} - \mathbf{a}_{\text{ref}})_i = \mathbf{J}_i^\top \mathbf{a} - a_{\text{ref}, i}$$
+### 2.1 从松弛变量得到单侧二次惩罚
 
-根据**高斯最小约束原理（Gauss's Principle of Least Constraint）**，加入凸化软接触惩罚势后，真实的约束加速度 $\mathbf{a}^* = \ddot{\mathbf{q}}$ 是下面这个**无约束、全局严格凸、$C^1$ 光滑分段二次函数**的唯一全局极小值点：
+记 $J_i$ 是 $J$ 的第 $i$ **行**， $a_{{\rm ref},i}$ 包含该行给定的参考加速度，运动学已知项按同一约定移到右端。令 $r_i=J_i a-a_{{\rm ref},i}$。对单边行引入松弛 $s_i$，要求 $r_i+s_i\ge0$，代价为 $s_i^2/(2R_i)$。给定 $a$ 后，
 
-$$\Phi(\mathbf{a}) = \underbrace{\frac{1}{2}(\mathbf{a} - \mathbf{a}_{\text{smooth}})^\top \mathbf{M}(\mathbf{a} - \mathbf{a}_{\text{smooth}})}_{\text{惯性能（偏离自由加速度的代价）}} + \underbrace{\sum_{i=1}^{m} \psi_i\big(r_i(\mathbf{a})\big)}_{\text{接触与约束惩罚势}}$$
+$$
+\min_{s_i\ge-r_i}\frac{s_i^2}{2R_i}
+=\frac{d_i}{2}\min(0,r_i)^2,\qquad
+s_i^\ast =\max(0,-r_i),\quad d_i=R_i^{-1}.
+$$
 
-其中对单边接触/金字塔摩擦行，惩罚函数为**单侧二次铰链函数**：
+等式行则必须取 $s_i=-r_i$，故代价恒为 $d_i r_i^2/2$。高斯最小约束原理用质量加权距离衡量与自由加速度的偏离，消去松弛量后得
 
-$$\psi_i(r) = \begin{cases}
-\dfrac{1}{2} d_i r^2, & r < 0 \quad (\text{约束激活！产生正推力 } f_i = -d_i r > 0) \\
-0, & r \ge 0 \quad (\text{约束未激活/分离，推力 } f_i = 0)
-\end{cases}$$
+$$
+\Phi(a)=\tfrac12(a-a_s)^TM(a-a_s)+\sum_{i=1}^m\psi_i(r_i).
+$$
 
-### 2.2 推导原始空间高斯-牛顿法的梯度与活跃集 Hessian
-对 $\Phi(\mathbf{a})$ 逐项求一阶梯度与二阶 Hessian：
+这是加速度上的代价函数，量纲与位置上的弹性势能不同。第一项严格凸，其他项凸，故有唯一极小点。单边项在零处左右一阶导数同为零，二阶导数却从 $d_i$ 变为 0，故一般只保证一阶连续。
 
-1. **精确梯度 $\mathbf{g}(\mathbf{a}) = \nabla \Phi(\mathbf{a}) \in \mathbb{R}^{n_v}$**：
-   - 第一项梯度为 $\mathbf{M}(\mathbf{a} - \mathbf{a}_{\text{smooth}}) = \mathbf{M}\mathbf{a} - \mathbf{f}_{\text{smooth}}$；
-   - 对第 $i$ 条约束，链式法则得 $\nabla_{\mathbf{a}} \psi_i(r_i(\mathbf{a})) = \psi_i'(r_i)\,\mathbf{J}_i = -f_i \mathbf{J}_i$，其中接触力 $f_i = \max(0, -d_i r_i)$。
-   - 汇总记活跃约束集合 $\mathcal{A}(\mathbf{a}) = \{i : r_i(\mathbf{a}) < 0\}$，立得：
+### 2.2 梯度、Hessian 与力的符号
 
-   $$\mathbf{g}(\mathbf{a}) = \mathbf{M}\mathbf{a} - \mathbf{f}_{\text{smooth}} + \mathbf{J}_{\mathcal{A}}^\top \mathbf{D}_{\mathcal{A}} \big(\mathbf{J}_{\mathcal{A}}\mathbf{a} - \mathbf{a}_{\text{ref}, \mathcal{A}}\big) = \mathbf{M}\mathbf{a} - \mathbf{f}_{\text{smooth}} - \mathbf{J}^\top \mathbf{f}_{\text{efc}}(\mathbf{a})$$
+令 $f_i=-\psi_i'(r_i)$。单边行有 $f_i=\max(0,-d_i r_i)$，等式行有 $f_i=-d_i r_i$。由链式法则，
 
-   *(物理检验：在极小值点 $\mathbf{g}(\mathbf{a}^*) = \mathbf{0} \iff \mathbf{M}\mathbf{a}^* = \mathbf{f}_{\text{smooth}} + \mathbf{J}^\top \mathbf{f}_{\text{efc}}$，完美还原牛顿第二定律！)*
+$$
+g(a)=M(a-a_s)+\sum_i J_i^T\psi_i'(r_i)
+=Ma-f_s-J^Tf .
+$$
 
-2. **活跃集二阶 Hessian $\mathbf{H}(\mathbf{a}) = \nabla^2 \Phi(\mathbf{a}) \in \mathbb{R}^{n_v \times n_v}$**：
-   $$\mathbf{H}(\mathbf{a}) = \mathbf{M} + \mathbf{J}_{\mathcal{A}}^\top \mathbf{D}_{\mathcal{A}} \mathbf{J}_{\mathcal{A}}$$
+因此 $g=0$ 正好还原动力学平衡。在不跨越分支的区域内，令 $\mathcal A$ 包含等式行和 $r_i\lt 0$ 的单边行， $D_{\mathcal A}=\operatorname{diag}(d_i)_{i\in\mathcal A}$，则
 
-   **极其优美的性质**：
-   - 因为 $\mathbf{M} \succ \mathbf{0}$ 且 $\mathbf{J}_{\mathcal{A}}^\top \mathbf{D}_{\mathcal{A}} \mathbf{J}_{\mathcal{A}} \succeq \mathbf{0}$，**$\mathbf{H}(\mathbf{a})$ 永远严格对称正定（SPD）！**
-   - 维度永远锁定在机器人自由度 **$n_v \times n_v$（如 Unitree G1 恒为 $35 \times 35$！）**，哪怕地面突然多出 100 个接触点，矩阵尺寸也纹丝不动！
-   - 一旦活跃集 $\mathcal{A}(\mathbf{a})$ 不再变化，$\Phi(\mathbf{a})$ 局部就是精确二次型，**牛顿步 $\mathbf{H}\mathbf{d} = -\mathbf{g}$ 只需 1 步直达全局精确解！** 这也是为什么实测 Unitree G1 的牛顿迭代中位数仅需 **3 步**！
+$$
+H=M+J_{\mathcal A}^TD_{\mathcal A}J_{\mathcal A},\qquad
+p^THp=p^TMp+\sum_{i\in\mathcal A}d_i(J_ip)^2>0\quad(p\ne0).
+$$
 
-3. **增量 Cholesky 秩-1 更新（Incremental Newton）**：
-   MuJoCo Warp / InstantMimic 进一步利用相邻两步牛顿之间活跃集 $\mathcal{A}$ 只增删极少数约束的特点，用 Cholesky 秩-1 增删（Rank-1 Update/Downdate）动态更新 $\mathbf{L}$ 因子，封装在单世界 1-CTA 持久化核 `solve_incremental_newton_kernel` 中运行！
+这里得到的是该分支的精确 Hessian。矩阵尺寸为 $n_v\times n_v$，加接触会增加组装和状态判断的工作量。比如一个浮动基座占 6 个速度分量，另有 29 个单自由度关节时 $n_v=35$。四元数的存储长度不应算进速度维数。
 
----
+在同一二次分支上，解 $Hp=-g$ 得 $g(a+p)=g(a)+Hp=0$。只有当候选点符合假设的分支并接受整步时，才可以据此宣布收敛。若只增删一条标量二次行， $H$ 改变 $\pm d_iJ_i^TJ_i$，是秩一更新或降阶。能否复用 Cholesky 因子还受数值稳定性、变化行数和具体后端实现影响。[MuJoCo 求解算法](https://mujoco.readthedocs.io/en/stable/computation/index.html#algorithms) · [MuJoCo Warp 源码](https://github.com/google-deepmind/mujoco_warp)
 
-## 3. InstantMimic（SIGGRAPH Asia 2026）的系统剖析与 GPU 原生突破
+### 2.3 手算一次跨分支的 Newton 更新
 
-为什么同样跑在 GPU 上，经典框架 Isaac Lab 练一个后空翻还要数十分钟，而 **InstantMimic** 仅需 **2 秒**？
+取 $M=2,\ a_s=-3,\ J=1,\ a_{\rm ref}=0,\ d=4$。则
 
-### 3.1 震撼的性能剖析结果
-InstantMimic 对 Isaac Lab 标准 DeepMimic PPO 训练循环做微秒级时间线剖析，揭示了一个残酷的事实：
-- **GPU 有 77% 的时间在空转或低利用率停顿**！
-- **纯物理计算仅占 22.3%–32.1%**；
-- 看似不起眼的 **后物理阶段（奖励/终止 25.1%、重置 25.2%、观测拼接 13.8%）竟然吃掉了 64.1% 的挂钟时间**！
+$$
+\Phi(a)=(a+3)^2+2\min(0,a)^2 .
+$$
 
-两大系统级元凶：
-1. **PyTorch Kernel 碎片化**：高层张量代码把奖励和观测拆成几十个微小内核，CPU 启动延迟 + 中间张量显存读写把吞吐拖垮；
-2. **隐式 CPU-GPU 同步停顿（占 16%）**：如 `if terminated.any().item(): reset()` 中的 `.item()` 强制每步排空 GPU 流水线，以及状态访问器悄悄把 CPU 缓冲区 `.to(device)`。
+从 $a_0=1$ 出发，单边行未激活， $g=8,H=2$，整步候选为 $-3$。但 $\Phi(1)=16$， $\Phi(-3)=18$，整步反而增大代价。若只走一半，则 $a_1=-1$，代价降为 6。此时 $g=2(a_1+3)+4a_1=0$， $f=4$。代回 $Ma=f_s+J^Tf$，两端均为 $-2$。这一步同时展示了线搜索的作用和接触力的符号。
 
-### 3.2 InstantMimic 的三大系统级武器
-1. **NVIDIA Warp 显式算子融合 + CUDA Graph**：将全部奖励、终止、重置、观测写进单个 `@wp.kernel`（仅奖励核就比 Vanilla PyTorch 提速 **89.7×**：`281 μs → 3.14 μs`！），再将整条 Rollout 录成 CUDA Graph，PPO 策略更新侧配合 `torch.compile`；
-2. **零拷贝常驻 + 无条件掩码重置**：直接原位读 MuJoCo Warp GPU 数组，删掉 `if terminated.any().item():`，每步在 CUDA Graph 内**无条件发射重置核**，线程内部按 `terminated | truncated` 掩码决定是否写回，彻底消灭主机同步；
-3. **Plan–Propose–Experiment 三阶段 LLM Agent 自动 HPO**：当单次后空翻训练缩短到十几秒，人类调参成为新瓶颈；LLM 代理通过结构化策略文档 + 单轴坐标搜索 + 回溯基线选择，涌现出“动态棘轮扩界（将 `kl_threshold` 自动外扩 30×）”、“跨参数耦合诊断（同步放大 `ratio_clip`）”与“跨类别转向”，把后空翻训练进一步压到 **2.17 秒**！
+## 3. 从单个世界扩展到整条训练管线
 
----
+MuJoCo Warp 提供 GPU 上的物理计算。[InstantMimic](https://arxiv.org/html/2609.09821v1) 研究了模仿学习中从策略推理到 PPO 更新的系统代价。阅读论文图 2 与图 5 时要区分一次采样步和一次奖励计算。两者的分母不同。
 
-## 4. InstantMimic 依然留下的隐藏瓶颈（引出我们的方向 C 原创 SOTA）
+| 环节 | 可能产生的浪费 | 可采用的处理 | 必须保留的语义 |
+|---|---|---|---|
+| 奖励、终止、观测 | 许多小核与临时数组反复读写 | 融合共享输入的计算 | 同一物理时刻、同一坐标系与奖励权重 |
+| 状态访问 | 每步在 CPU 和 GPU 间复制 | 直接读设备驻留的仿真数组 | 生命周期、流依赖、数据是否已更新 |
+| 重置 | 主机逐步读取终止标量再决定是否发射 | 每步发射，设备端按世界掩码写回 | 先保存回报与终止状态，再重置 |
+| 重复执行 | 主机逐个提交相同操作 | CUDA Graph 记录并重放依赖图 | 缓冲区、形状、分支与随机数流 |
+| PPO 更新 | 反复执行小张量算子 | 编译与批处理 | 旧策略概率、优势、批次和优化器状态 |
 
-即便在 InstantMimic 已极致融合的 Unitree G1（2048 envs）CUDA Graph 上，我们做深度微架构与源码剖析后仍挖出三个此前未被发现的零精度损失突破口：
-1. **精度/缓冲超配**：策略网络未启用 Blackwell 原生 `BF16`（+8%–12%），约束缓冲 `njmax=250 / nconmax=35` 有 53%–75% 始终为空；
-2. **隐藏在 `mujoco_warp._src.solver._solve_init_dof` 中的盲目热启动退化 bug**；
-3. **静态 1-CTA/World 持久化牛顿核的 0.06% 极端长尾 SM 饥饿**（暴力砍 `maxiter` 会摧毁 RL 奖励，必须零精度损失地解决！）。
+**融合与图重放解决不同的成本。** 如果三个核依次读写中间量 $b,c$，图重放仍可以包含三个核，主要减少提交开销。融合有机会让 $b,c$ 只留在寄存器，但也可能增大寄存器需求，甚至需要跨块同步而无法简单合并。
 
-这些发现与完整原创解决方案 **WC-Mimic** 将在下一篇 [5.2 原创 SOTA：WC-Mimic](02-innovation-wc-mimic.md) 中彻底展开！
+## 4. 用同一分母理解加速比
+
+若基线总时间归一为 1，其中某阶段占 $p$，只把它加速 $s$ 倍，额外开销占原总时间的 $c$，在各阶段顺序执行的模型下
+
+$$
+S_{\rm total}=\frac{1}{(1-p)+p/s+c}.
+$$
+
+若某个稀疏求解核占训练时间 20%，即使它加速 2 倍且 $c=0$，训练也只加速 $1/0.9\approx1.11$ 倍。若发生重叠执行，还要看该核是否在关键路径上。
+
+令一段采集和一次更新的总墙钟时间为 $T_{\rm wall}$。每秒策略样本为 $WT/T_{\rm wall}$，每秒物理子步为 $WTD/T_{\rm wall}$。达到某个预定跟踪误差需要的总时间还取决于采样效率、策略更新和随机种子。不能用前两个数替代学习质量。论文中的超参数搜索也有额外成本，见 [6.1](../06-research-reports/01-frontier-papers-survey.md)。
+
+## 自测
+
+1. 已知 $W=1024,T=16,D=4$，采样和更新合计 0.2 秒。两种吞吐分别是多少？
+2. 为什么增加约束行不扩大原始 Newton 矩阵，却仍可能变慢？
+3. 在上面的一维算例里，若自由加速度换为 $+3$，解是什么？
+
+<details>
+<summary>核对答案</summary>
+
+1. 每秒 81,920 个策略样本、327,680 个物理子步。
+2. $J$ 的行数增加，需要评估更多残差、更新更多矩阵贡献，活跃集也可能变化。
+3. $a=3$，此时惯性项和单边罚项都为零，接触力为零。
+
+</details>
+
+[下一篇 · 5.2 初值和任务顺序](02-innovation-wc-mimic.md) · [总目录](../README.md)
