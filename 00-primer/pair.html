@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>两个线程的一轮更新 · GPU 物理仿真</title>
+<title>两质点系统的 Jacobi 迭代 · GPU 物理仿真</title>
 <style>
 :root {
   color-scheme:light dark;
@@ -74,9 +74,9 @@ footer {margin-top:22px;border-top:1px solid var(--line);padding-top:12px}
 <body>
 <main>
 <header>
-  <div class="kicker">0.2　/　JACOBI 迭代</div>
-  <h1>两个线程的一轮更新</h1>
-  <p>两个单位质量的质点由一根劲度系数为 4 N/m 的弹簧连接。初始位移为 (1, 0) m，速度为零。下面各轮都在求同一个物理步的末位置。</p>
+  <div class="kicker">0.2　/　后向欧拉法</div>
+  <h1>两质点系统的 Jacobi 迭代</h1>
+  <p>两个质量均为 1 kg 的质点由刚度为 4 N/m 的弹簧连接。初始位移为 (1, 0) m，初始速度为零。各轮迭代求解同一物理步末的位移。</p>
 </header>
 <section class="controls" aria-label="参数与迭代">
   <div class="count">
@@ -91,14 +91,14 @@ footer {margin-top:22px;border-top:1px solid var(--line);padding-top:12px}
 </section>
 <section class="board">
   <div class="lead">
-    <h2>两份数组，一次交换</h2>
+    <h2>双缓冲与线程读写</h2>
     <span id="equation" class="math num"></span>
   </div>
   <div class="grid">
     <div class="cell a">旧值 y₀<b class="num" id="old0"></b></div>
     <div class="cell b">旧值 y₁<b class="num" id="old1"></b></div>
   </div>
-  <svg class="cross" viewBox="0 0 100 48" preserveAspectRatio="none" role="img" aria-label="线程 0 读取旧值 1，线程 1 读取旧值 0">
+  <svg class="cross" viewBox="0 0 100 48" preserveAspectRatio="none" role="img" aria-label="线程 0 读取上一轮的 y₁，线程 1 读取上一轮的 y₀">
     <path class="a" vector-effect="non-scaling-stroke" d="M25 0 C25 20 75 28 75 45"/>
     <path class="b" vector-effect="non-scaling-stroke" d="M75 0 C75 20 25 28 25 45" stroke-dasharray="6 3"/>
   </svg>
@@ -121,14 +121,14 @@ footer {margin-top:22px;border-top:1px solid var(--line);padding-top:12px}
 </section>
 <section>
   <div class="compare">
-    <h2>与直接消元的解对照</h2>
+    <h2>直接解与迭代残差</h2>
     <span class="math" id="exact"></span>
   </div>
   <table aria-label="Jacobi 近似和真实残差的无穷范数">
     <thead><tr><th scope="col">轮次</th><th scope="col">y₀ (m)</th><th scope="col">y₁ (m)</th><th scope="col">最大残差</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
-  <p class="small">最大残差取 b − Ay 各分量的绝对值的最大值，单位 kg·m。表内小数作显示舍入，后续计算使用未舍入值。</p>
+  <p class="small">最大残差为 ‖b − Ay‖∞，即各分量绝对值的最大值，单位为 kg·m。表中仅对显示值舍入。</p>
 </section>
 <footer>
   <p id="ratio"></p>
@@ -163,10 +163,10 @@ function draw() {
   set("expr0","("+a+" + "+fmt(v)+") / "+(a+1));
   set("expr1",fmt(u)+" / "+(a+1));
   set("new0",fmt(p)); set("new1",fmt(q));
-  set("updated","两个线程都读第 "+(j-1)+" 轮。若线程 1 提前读了新 y₀，会写出 "+
-       fmt(p/(a+1))+"，本轮应写 "+fmt(q)+"。");
+  set("updated","两个线程均读取第 "+(j-1)+" 轮的位移。若线程 1 读取本轮已更新的 y₀，所得 y₁ 为 "+
+       fmt(p/(a+1))+"，而 Jacobi 迭代给出 "+fmt(q)+"。");
   set("exact", "y* = ("+(a+1)+"/"+(a+2)+", 1/"+(a+2)+") m");
-  set("ratio","每轮收缩因子为 1/"+(a+1)+"。步长越大，本例的迭代收敛越慢。切换步长也会改变目标时刻和直接解。");
+  set("ratio","误差的收缩因子为 1/"+(a+1)+"。本例中，增大物理步长会减慢迭代收敛，同时改变求解的目标时刻及其对应的直接解。");
   const rows = el("rows");
   rows.replaceChildren();
   y.forEach(([x0,x1],n) => {
