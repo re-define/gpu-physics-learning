@@ -169,4 +169,4 @@ $$
 
 </details>
 
-[研究问题一、二](../06-research-reports/06-research-questions.md) · [4.1 闭环多体动力学](../04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md) · [总目录](../README.md)
+[3.3 AGIPC](03-agipc-algebraic-coarsening.md) · [研究问题一、二](../06-research-reports/06-research-questions.md) · [4.1 闭环多体动力学](../04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md) · [总目录](../README.md)

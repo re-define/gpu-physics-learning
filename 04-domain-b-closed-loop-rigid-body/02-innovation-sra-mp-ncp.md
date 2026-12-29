@@ -188,4 +188,4 @@ $$
 
 </details>
 
-[同一次落地的三种模型](../06-research-reports/03-one-contact-three-models.md) · [研究问题三](../06-research-reports/06-research-questions.md) · [下一篇 · 5.1 多世界仿真](../05-domain-c-gpu-rl-physics/01-mujoco-warp-and-instantmimic-explained.md)
+[4.3 ComFree-Sim](03-comfree-sim-analytical-contact.md) · [同一次落地的三种模型](../06-research-reports/03-one-contact-three-models.md) · [研究问题三](../06-research-reports/06-research-questions.md) · [下一篇 · 5.1 多世界仿真](../05-domain-c-gpu-rl-physics/01-mujoco-warp-and-instantmimic-explained.md)

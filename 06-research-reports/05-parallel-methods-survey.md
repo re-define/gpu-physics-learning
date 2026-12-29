@@ -1,6 +1,6 @@
 # 6.5 并行仿真方法比较
 
-[目录](../README.md) · [0.3 弹簧链的并行计算](../00-primer/03-from-equations-to-gpu.md) · [6.6 研究假设与适用条件](06-research-questions.md)
+[目录](../README.md) · [0.3 弹簧链的并行计算](../00-primer/03-from-equations-to-gpu.md) · [6.6 研究假设与适用条件](06-research-questions.md) · [6.7 近期前沿进展综述（2025–2026）](07-recent-2025-2026-advances.md)
 
 物理方程中的局部作用决定了计算所需的数据范围，线程的划分方式决定了数据在何处汇合。以弹簧网络为例，按边计算可以复用两个端点大小相等、方向相反的内力，但多条边需要同时向同一顶点累加。按顶点计算可以独占输出位置，代价是重复求取部分边力。
 
@@ -102,7 +102,7 @@ $$
 
 第二式表明修正后的残差与 $P$ 的列空间正交。只在粗空间求解时，搜索方向受限于该空间。若将粗空间校正与细网格松弛组合为预条件器，继续求解并检查全空间方程，仍可逼近原方程的解。
 
-[StiffGIPC](https://arxiv.org/abs/2411.06224v4) 的 CE-MAS 用多层局部解构造预条件器。[AGIPC，2026 预印本](https://arxiv.org/abs/2605.04773) 根据边标记进行代数聚合，在需要保留细节的区域限制粗化，将细尺度梯度和 Hessian 归并到粗节点。形成 $P^THP$ 时，多条细网格边可能对应同一对粗节点，因此需要按输出块累加。详见 [2.2 节](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md)。
+[StiffGIPC](https://arxiv.org/abs/2411.06224v4) 的 CE-MAS 用多层局部解构造预条件器。[AGIPC，2026 预印本](https://arxiv.org/abs/2605.04773) 根据边标记进行代数聚合，在需要保留细节的区域限制粗化，将细尺度梯度和 Hessian 归并到粗节点。形成 $P^THP$ 时，多条细网格边可能对应同一对粗节点，因此需要按输出块累加。详见 [2.2 节](../02-core-solvers/02-schwarz-multigrid-and-chebyshev.md) 与 [3.3 节](../03-domain-a-deformable-ipc/03-agipc-algebraic-coarsening.md)。
 
 ## 3. MPM 中的粒子与网格传输
 
@@ -193,8 +193,8 @@ $$
 |---|---|---|
 | [SAP，2022](https://arxiv.org/abs/2110.10107) | 从柔顺摩擦接触出发，解析消去约束变量，构造无约束凸优化问题 | 接触柔度及正则化参数影响允许的穿透与滑移 |
 | [From Compliant to Rigid Contact Simulation，2024](https://arxiv.org/abs/2405.17020) 与 [Kamino，2026](https://arxiv.org/abs/2603.16536v2) | 以近端方法求解接触 NCP，后者支持闭环机构与异构多世界 | 锥投影按接触点独立进行，动力学耦合由线性求解承担。随迭代收敛而消失的近端项有别于永久柔度 |
-| [ComFree-Sim，2026 预印本](https://arxiv.org/abs/2603.12185v3) | 用基于阻抗的预测修正解耦接触对，采用包含滚动和扭转的接触模型 | 不同接触对可独立求值，所得力或冲量仍需归并到共享物体 |
-| [FLASH，2026 预印本](https://arxiv.org/abs/2604.17513) | 将细粒度并行 NCP、碰撞处理和数据布局用于可变形体操作学习 | 顶点与接触点的数量决定局部工作量，形变约束与接触仍须共同满足 |
+| [ComFree-Sim，2026 预印本](https://arxiv.org/abs/2603.12185v3)（详述见 [4.3 节](../04-domain-b-closed-loop-rigid-body/03-comfree-sim-analytical-contact.md)） | 用基于阻抗的预测修正解耦接触对，采用包含滚动和扭转的接触模型 | 不同接触对可独立求值，所得力或冲量仍需归并到共享物体 |
+| [FLASH，2026 预印本](https://arxiv.org/abs/2604.17513)（详述见 [4.5 节](../04-domain-b-closed-loop-rigid-body/05-flash-parallel-ncp-manipulation.md)） | 将细粒度并行 NCP、碰撞处理和数据布局用于可变形体操作学习 | 顶点与接触点的数量决定局部工作量，形变约束与接触仍须共同满足 |
 
 接触点 $i,j$ 通过 $D_{ij}=J_iM^{-1}J_j^T$ 耦合。最大坐标下，若质量矩阵按刚体分块且两条约束不共享刚体，则这一个直接块为零。消去关节后，间接耦合仍可能通过 Schur 补出现。[2.3 接触方程](../02-core-solvers/03-contact-ncp-coulomb-and-admm.md) · [4.2 双边凝聚](../04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md)
 
@@ -238,7 +238,7 @@ $$
 - [DiffTaichi](https://arxiv.org/abs/1910.00935) 通过程序变换生成梯度内核，并记录前向计算顺序供反向重放。前向中多处读取同一变量，对应反向中向该变量累加多项梯度。
 - [DiffPD](https://arxiv.org/abs/2101.05917) 利用 Projective Dynamics 的前向预分解加快反向计算。本节 2.1 小节中的固定矩阵 $Q$ 可供复用，完整导数仍包含局部投影对状态的依赖。
 - [Improving Gradient Computation for Differentiable Physics Simulation with Contacts](https://arxiv.org/abs/2305.00092) 分析了运动物体的接触法向及撞击时刻对梯度的影响。前向位置相近的两条轨迹可能具有不同的接触事件导数。
-- [DiffGIPC，2026 预印本](https://arxiv.org/abs/2610.19091v2) 结合仿射体导数与可变形体接触。采用 [3.1 节的 12 个仿射自由度](../03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) 后，静止构型的几何参数仍会通过接触点位置影响梯度。
+- [DiffGIPC，2026 预印本](https://arxiv.org/abs/2610.19091v2)（详述见 [3.6 节](../03-domain-a-deformable-ipc/06-diffgipc-differentiable-contact.md)）结合仿射体导数与可变形体接触。采用 [3.1 节的 12 个仿射自由度](../03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) 后，静止构型的几何参数仍会通过接触点位置影响梯度。
 
 ## 7. 独立物理世界与跨环境归约
 
@@ -274,4 +274,4 @@ J_F=\operatorname{diag}(J_0,\ldots,J_{W-1}).
 
 </details>
 
-[6.6 研究假设与适用条件](06-research-questions.md)
+[6.6 研究假设与适用条件](06-research-questions.md) · [6.7 近期前沿进展综述（2025–2026）](07-recent-2025-2026-advances.md)

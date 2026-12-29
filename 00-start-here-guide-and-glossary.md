@@ -129,6 +129,10 @@ f(x+p)-f(x)
 | PD，Decimation | 比例微分控制把位置与速度误差转为力矩。控制分频规定每次动作覆盖几个物理步 | [1.9](01-foundations/09-rl-ppo-and-pd-control-basics.md) |
 | MDP，GAE，PPO | 马尔可夫决策过程定义任务，广义优势估计从轨迹估计相对收益，近端策略优化更新策略 | [1.9](01-foundations/09-rl-ppo-and-pd-control-basics.md) |
 | XPBD，VBD，MPM，SPH | 依次从约束、顶点、粒子与网格、粒子邻域组织计算 | [6.5](06-research-reports/05-parallel-methods-survey.md) |
+| AGIPC，Planar-DAT，DiffGIPC | 依次对应求解期动态代数粗化、分离超平面法向截断防穿透/防翻转、混合坐标 GPU 隐式伴随求导 | [3.3](03-domain-a-deformable-ipc/03-agipc-algebraic-coarsening.md)、[3.5](03-domain-a-deformable-ipc/05-divide-and-truncate-multiphysics.md)、[3.6](03-domain-a-deformable-ipc/06-diffgipc-differentiable-contact.md) |
+| 无屏障增广拉格朗日接触 | 以双态解耦与有限罚系数对偶更新替代对数屏障，缓解间隙病态与 TOI 步长锁死 | [3.4](03-domain-a-deformable-ipc/04-barrier-free-elastodynamics.md) |
+| ComFree-Sim，CQDC，FLASH | 依次对应无互补对偶锥闭式接触、可微凸准静态接触、稀疏逆局部—全局与轻量级并行 NCP | [4.3](04-domain-b-closed-loop-rigid-body/03-comfree-sim-analytical-contact.md)、[4.4](04-domain-b-closed-loop-rigid-body/04-cqdc-warp-differentiable-contact.md)、[4.5](04-domain-b-closed-loop-rigid-body/05-flash-parallel-ncp-manipulation.md) |
+| mjlab，MimicNow，GRASP / TSMC | 依次对应 MuJoCo Warp 管理器式学习框架、世界模型课程与全覆盖模仿、归档样本代理梯度引导退火蒙特卡洛 | [5.3](05-domain-c-gpu-rl-physics/03-mjlab-mujoco-warp-framework.md)、[5.4](05-domain-c-gpu-rl-physics/04-mimicnow-world-model-curricula.md)、[5.5](05-domain-c-gpu-rl-physics/05-grasp-gradient-guided-sampling.md) |
 
 ### GPU 和并行计算
 

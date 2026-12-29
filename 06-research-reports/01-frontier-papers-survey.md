@@ -1,6 +1,6 @@
 # 6.1 三项代表性工作的比较分析
 
-[目录](../README.md) · [专题报告](00-three-paper-brief.md) · [6.5 并行仿真方法比较](05-parallel-methods-survey.md) · [6.6 研究假设与适用条件](06-research-questions.md)
+[目录](../README.md) · [专题报告](00-three-paper-brief.md) · [6.5 并行仿真方法比较](05-parallel-methods-survey.md) · [6.6 研究假设与适用条件](06-research-questions.md) · [6.7 近期前沿进展综述](07-recent-2025-2026-advances.md)
 
 同一项仿真任务的计算量可能因三种原因下降。减少自由度会缩小允许的运动集合，改进预条件器会改变达到给定精度所需的迭代次数，重排数据访问则可能在保持原方程和迭代次序的条件下减少访存。区分这些因素，是比较下列三项工作的前提。
 
@@ -127,4 +127,4 @@ $$
 
 对于 StiffGIPC，检验装配等价性可比较同一向量上的矩阵作用，约化运动空间时还须考察被排除的位移分量。对于 Kamino，单步接触可行性与长期闭合误差各有独立含义。对于 InstantMimic，只有终止观测、随机数流和样本归属保持一致，执行顺序的改变才可单独归因于调度。
 
-[6.2 弹簧网络的无矩阵求解](02-matrix-free-elasticity.md) · [6.5 并行仿真方法比较](05-parallel-methods-survey.md) · [6.6 研究假设与适用条件](06-research-questions.md)
+[6.2 弹簧网络的无矩阵求解](02-matrix-free-elasticity.md) · [6.5 并行仿真方法比较](05-parallel-methods-survey.md) · [6.6 研究假设与适用条件](06-research-questions.md) · [6.7 近期前沿进展综述](07-recent-2025-2026-advances.md)

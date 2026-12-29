@@ -46,12 +46,12 @@
 
 ## 3–5　应用研究
 
-| 研究对象 | 先修章节与专题 | 分析内容 |
-|---|---|---|
-| A  布料、软体和高刚度接触 | 1.3、1.7、2.1、2.2 → [3.1 IPC 与 StiffGIPC](03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) → [3.2 Ritz、Chebyshev 与 PCG](03-domain-a-deformable-ipc/02-innovation-ritz-cheb-ipc.md) | 弹性单元与接触项的矩阵装配、预条件和搜索方向计算 |
-| B  机器人闭环、关节和摩擦 | 1.5、2.3、2.4 → [4.1 Kamino](04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md) → [4.2 双边凝聚与精修](04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md) | 刚体速度到接触速度的映射及约束冲量的反向传递 |
-| C  多世界仿真与强化学习 | 1.4、1.5、1.9 → [5.1 MuJoCo Warp 与 InstantMimic](05-domain-c-gpu-rl-physics/01-mujoco-warp-and-instantmimic-explained.md) → [5.2 热启动与任务分桶](05-domain-c-gpu-rl-physics/02-innovation-wc-mimic.md) | 同一世界的子步依赖、独立世界的调度与训练同步 |
-| 扩展  粒子、流体、可微仿真 | 0.3、1.3、1.6 → [6.5 并行仿真方法比较](06-research-reports/05-parallel-methods-survey.md) | 粒子与网格的双向传输、邻域读取和反向传播 |
+| 研究对象 | 先修章节与主线专题 | 2025–2026 近期前沿专题 | 分析内容 |
+|---|---|---|---|
+| A  布料、软体和高刚度接触 | 1.3、1.7、2.1、2.2 → [3.1 IPC 与 StiffGIPC](03-domain-a-deformable-ipc/01-ipc-and-stiff-gipc-explained.md) → [3.2 Ritz、Chebyshev 与 PCG](03-domain-a-deformable-ipc/02-innovation-ritz-cheb-ipc.md) | [3.3 AGIPC](03-domain-a-deformable-ipc/03-agipc-algebraic-coarsening.md) · [3.4 无屏障弹性动力学](03-domain-a-deformable-ipc/04-barrier-free-elastodynamics.md) · [3.5 Divide and Truncate](03-domain-a-deformable-ipc/05-divide-and-truncate-multiphysics.md) · [3.6 DiffGIPC](03-domain-a-deformable-ipc/06-diffgipc-differentiable-contact.md) | 弹性与接触装配、代数粗化、无屏障增广拉格朗日、多物理半空间截断与混合坐标伴随求导 |
+| B  机器人闭环、关节和摩擦 | 1.5、2.3、2.4 → [4.1 Kamino](04-domain-b-closed-loop-rigid-body/01-kamino-closed-loop-explained.md) → [4.2 双边凝聚与精修](04-domain-b-closed-loop-rigid-body/02-innovation-sra-mp-ncp.md) | [4.3 ComFree-Sim](04-domain-b-closed-loop-rigid-body/03-comfree-sim-analytical-contact.md) · [4.4 CQDC-Warp](04-domain-b-closed-loop-rigid-body/04-cqdc-warp-differentiable-contact.md) · [4.5 FLASH](04-domain-b-closed-loop-rigid-body/05-flash-parallel-ncp-manipulation.md) | 闭环双边消元、无互补闭式接触、可微凸准静态操作与高分辨柔性体操作并行 NCP |
+| C  多世界仿真与强化学习 | 1.4、1.5、1.9 → [5.1 MuJoCo Warp 与 InstantMimic](05-domain-c-gpu-rl-physics/01-mujoco-warp-and-instantmimic-explained.md) → [5.2 热启动与任务分桶](05-domain-c-gpu-rl-physics/02-innovation-wc-mimic.md) | [5.3 mjlab](05-domain-c-gpu-rl-physics/03-mjlab-mujoco-warp-framework.md) · [5.4 MimicNow](05-domain-c-gpu-rl-physics/04-mimicnow-world-model-curricula.md) · [5.5 GRASP](05-domain-c-gpu-rl-physics/05-grasp-gradient-guided-sampling.md) | 管理器式学习框架、世界模型课程与全覆盖模仿、归档样本代理梯度引导采样 |
+| 扩展  粒子、流体、可微仿真 | 0.3、1.3、1.6 → [6.5 并行仿真方法比较](06-research-reports/05-parallel-methods-survey.md) | [6.7 近期前沿进展综述（2025–2026）](06-research-reports/07-recent-2025-2026-advances.md) | 粒子与网格双向传输、邻域读取、反向传播与近期十项代表工作的横向谱系对照 |
 
 ## 6　专题推导与文献综述
 
@@ -64,6 +64,7 @@
 | [6.4 批量线性求解与停止准则](06-research-reports/04-batched-solves-and-stopping.md) | 比较各系统独立求解与共享步长下的共轭梯度迭代，讨论分段归约和独立停止 |
 | [6.5 并行仿真方法比较](06-research-reports/05-parallel-methods-survey.md) | 对照约束法、顶点法、粒子网格法、流体仿真与可微物理中的局部运算和全局依赖 |
 | [6.6 研究假设与适用条件](06-research-reports/06-research-questions.md) | 分析残差重算、粗空间复用、闭环精修、任务调度、粒子归并和接触梯度的适用范围 |
+| [6.7 近期前沿进展综述（2025–2026）](06-research-reports/07-recent-2025-2026-advances.md) | 系统汇总并横向比较近一年十项前沿工作的数学模型、并行瓶颈、梯度范式与比较口径 |
 
 ## 误差分析索引
 
