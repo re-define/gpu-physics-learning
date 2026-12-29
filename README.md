@@ -6,7 +6,7 @@
 
 **从 [0.1 位移、力与导数](00-primer/01-from-motion-to-derivatives.md) 开始。** 想先了解一整个物理步，读 [0.0 导读与术语表](00-start-here-guide-and-glossary.md)。仓库使用 Markdown 数学公式，可直接在 GitHub 阅读。
 
-**论文短报告** · [GPU 物理仿真的三道难题](06-research-reports/00-three-paper-brief.md)用折叠布料、机器人落地和角色学后空翻，对照 StiffGIPC、Kamino、InstantMimic 的前作、解法和改进设想。
+**专题报告** · [GPU 物理仿真中的并行求解与训练调度](06-research-reports/00-three-paper-brief.md)对照 StiffGIPC、Kamino 与 InstantMimic 及其前期工作，分析接触装配、闭环约束求解和训练同步中的并行依赖。
 
 ## 第一轮，算清楚一个物理步
 
