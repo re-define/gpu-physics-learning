@@ -1,6 +1,6 @@
 # 6.1 读三篇论文，分别追踪矩阵、约束和执行顺序
 
-[总目录](../README.md) · [扩展调研](05-parallel-methods-survey.md) · [研究问题](06-research-questions.md)
+[总目录](../README.md) · [三篇论文短报告](00-three-paper-brief.md) · [扩展调研](05-parallel-methods-survey.md) · [研究问题](06-research-questions.md)
 
 先看一篇论文改动了哪一层。物理模型决定什么样的运动是允许的。离散化把连续运动写成一步方程。求解算法决定怎样逼近这一步的解。GPU 实现决定哪些运算能同时进行、何时要交换结果。以下三篇各选一个问题来读。
 
