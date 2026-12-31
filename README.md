@@ -66,6 +66,8 @@
 | [6.6 研究假设与适用条件](06-research-reports/06-research-questions.md) | 分析残差重算、粗空间复用、闭环精修、任务调度、粒子归并和接触梯度的适用范围 |
 | [6.7 近期前沿进展综述（2025–2026）](06-research-reports/07-recent-2025-2026-advances.md) | 系统汇总并横向比较近一年十项前沿工作的数学模型、并行瓶颈、梯度范式与比较口径 |
 
+[调研周报　2026 年 12 月 31 日](06-research-reports/weekly/2026-12-31.md) · [Word 版](06-research-reports/weekly/2026-12-31.docx?raw=true)
+
 ## 误差分析索引
 
 | 现象 | 分析依据 | 对应章节 |
